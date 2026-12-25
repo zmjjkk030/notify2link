@@ -1,1 +1,63 @@
 
+name: build-apk
+
+# 本机没有 JDK / Android SDK 时走这条路：ubuntu runner 上出 app-debug.apk。
+# 用 setup-gradle 装指定版本的 Gradle，所以仓库里不需要提交 gradle wrapper 的二进制。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+
+      - name: 确认 Android SDK 35 在位
+        run: |
+          set -eu
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --install "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
+          fi
+          ls "$ANDROID_HOME/platforms"
+
+      - name: 编 APK
+        working-directory: android
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: 校验产物
+        run: |
+          set -eu
+          APK=$(find android/app/build/outputs/apk/debug -name '*.apk' | head -1)
+          ls -l "$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$APK" | head -5
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NotifyLink-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          overwrite: true
