@@ -17,6 +17,8 @@
 static NSString *const kHostKey = @"host";
 static NSString *const kPortKey = @"port";
 static NSString *const kAutoKey = @"auto";
+// 通知权限/收到条数/投递结果发生变化时，UI 用这个通知刷新诊断信息。
+static NSString *const IDNotifyStateChanged = @"IDNotifyStateChanged";
 
 #pragma mark - 静音 WAV
 
@@ -96,10 +98,16 @@ static NSData *IDMakeSilentWAV(void) {
 + (instancetype)shared;
 - (void)requestAuthorizationIfNeeded;
 - (void)post:(NSDictionary *)payload;
+- (NSString *)diagSummary;
 @end
 
 @implementation IDNotifier {
   NSMutableOrderedSet<NSString *> *_seen;
+  NSInteger _receivedCount;
+  NSInteger _deliveredCount;
+  NSInteger _failedCount;
+  NSString *_lastReceived;
+  NSString *_lastError;
 }
 
 + (instancetype)shared {
@@ -120,7 +128,23 @@ static NSData *IDMakeSilentWAV(void) {
                                           UNAuthorizationOptionBadge)
                         completionHandler:^(BOOL granted, NSError *error) {
     NSLog(@"NotifyLink: notification permission granted=%d error=%@", granted, error);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [[NSNotificationCenter defaultCenter] postNotificationName:IDNotifyStateChanged object:nil];
+    });
   }];
+}
+
+- (NSString *)diagSummary {
+  NSMutableString *s = [NSMutableString stringWithFormat:@"收到 %ld 条", (long)_receivedCount];
+  if (_lastReceived.length) {
+    NSString *last = _lastReceived.length > 40
+        ? [[_lastReceived substringToIndex:40] stringByAppendingString:@"…"]
+        : _lastReceived;
+    [s appendFormat:@"（最近：%@）", last];
+  }
+  [s appendFormat:@"\n投递成功 %ld，失败 %ld", (long)_deliveredCount, (long)_failedCount];
+  if (_failedCount > 0 && _lastError.length) [s appendFormat:@"（%@）", _lastError];
+  return s;
 }
 
 - (void)post:(NSDictionary *)payload {
@@ -128,20 +152,31 @@ static NSData *IDMakeSilentWAV(void) {
   if (![ident isKindOfClass:[NSString class]] || ident.length == 0) {
     ident = [NSString stringWithFormat:@"%@|%@", payload[@"pkg"] ?: @"", payload[@"time"] ?: @""];
   }
+  NSString *app = payload[@"app"];
+  NSString *title = payload[@"title"];
+  NSString *text = payload[@"text"];
+
+  // 只要走到这里，就说明 Android 的 JSON 已经到 iOS 了（不管最后有没有弹横幅）。
+  _receivedCount++;
+  _lastReceived = [NSString stringWithFormat:@"%@｜%@",
+      app.length ? app : @"未知", text.length ? text : (title.length ? title : @"（空）")];
+
   // 补发/重连会重放同样的 payload：用「id+时间+标题+正文」去重。
   // 只按 id 去重会误杀同一通知 key 的正文更新（聊天 app 常复用 key）。
   NSString *fingerprint = [NSString stringWithFormat:@"%@|%@|%@|%@",
-      ident, payload[@"time"] ?: @"", payload[@"title"] ?: @"", payload[@"text"] ?: @""];
+      ident, payload[@"time"] ?: @"", title ?: @"", text ?: @""];
   @synchronized (_seen) {
-    if ([_seen containsObject:fingerprint]) return;
+    if ([_seen containsObject:fingerprint]) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:IDNotifyStateChanged object:nil];
+      });
+      return;
+    }
     [_seen addObject:fingerprint];
     while (_seen.count > 200) [_seen removeObjectAtIndex:0];
   }
 
   UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-  NSString *app = payload[@"app"];
-  NSString *title = payload[@"title"];
-  NSString *text = payload[@"text"];
   content.title = title.length ? title : (app.length ? app : @"通知");
   content.subtitle = title.length && app.length ? app : @"";
   content.body = text.length ? text : @"";
@@ -157,7 +192,16 @@ static NSData *IDMakeSilentWAV(void) {
   [[UNUserNotificationCenter currentNotificationCenter]
       addNotificationRequest:request
        withCompletionHandler:^(NSError *error) {
-    if (error) NSLog(@"NotifyLink: add failed %@", error);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (error) {
+        _failedCount++;
+        _lastError = error.localizedDescription ?: @"未知错误";
+        NSLog(@"NotifyLink: add failed %@", error);
+      } else {
+        _deliveredCount++;
+      }
+      [[NSNotificationCenter defaultCenter] postNotificationName:IDNotifyStateChanged object:nil];
+    });
   }];
 }
 
@@ -174,8 +218,16 @@ static NSData *IDMakeSilentWAV(void) {
 
 #pragma mark - 连接
 
+typedef NS_ENUM(NSInteger, IDClientState) {
+  IDClientStateDisconnected = 0,  // 红
+  IDClientStateConnecting,        // 黄
+  IDClientStateConnected,         // 绿
+};
+
+@class IDClient;
+
 @protocol IDClientDelegate <NSObject>
-- (void)clientStateChanged:(NSString *)state;
+- (void)client:(IDClient *)client state:(IDClientState)state detail:(NSString *)detail;
 @end
 
 @interface IDClient : NSObject <NSStreamDelegate>
@@ -217,7 +269,7 @@ static NSData *IDMakeSilentWAV(void) {
   if (!_read || !_write) {
     if (_read) { CFRelease(_read); _read = NULL; }
     if (_write) { CFRelease(_write); _write = NULL; }
-    [self report:@"创建连接失败"];
+    [self report:IDClientStateDisconnected detail:@"创建连接失败，3 秒后重试"];
     [self retry];
     return;
   }
@@ -229,7 +281,8 @@ static NSData *IDMakeSilentWAV(void) {
                                                forMode:NSRunLoopCommonModes];
   [(__bridge NSInputStream *)_read open];
   [(__bridge NSOutputStream *)_write open];
-  [self report:[NSString stringWithFormat:@"连接 %@:%ld …", _host, (long)_port]];
+  [self report:IDClientStateConnecting
+        detail:[NSString stringWithFormat:@"连接中… %@:%ld", _host, (long)_port]];
 
   // 没有超时的话，宿主那个服务没起时这里会永远停在「连接 …」。
   __weak IDClient *weakSelf = self;
@@ -239,7 +292,7 @@ static NSData *IDMakeSilentWAV(void) {
     // 只认自己这一次连接的定时器：重连/断线后旧定时器必须失效，否则状态会被
     // 「连接超时」反复覆盖，还会把正在建立的新连接拆掉。
     if (!me || me->_gen != gen || me->_open || !me->_wanted) return;
-    [me report:@"连接超时，3 秒后重试"];
+    [me report:IDClientStateDisconnected detail:@"连接超时，3 秒后重试"];
     [me teardown];
     [me retry];
   });
@@ -271,9 +324,9 @@ static NSData *IDMakeSilentWAV(void) {
   }
 }
 
-- (void)report:(NSString *)state {
+- (void)report:(IDClientState)state detail:(NSString *)detail {
   dispatch_async(dispatch_get_main_queue(), ^{
-    [self.delegate clientStateChanged:state];
+    [self.delegate client:self state:state detail:detail];
   });
 }
 
@@ -297,7 +350,7 @@ static NSData *IDMakeSilentWAV(void) {
     case NSStreamEventOpenCompleted: {
       if (stream == (__bridge NSStream *)_write) {
         _open = YES;
-        [self report:@"已连接"];
+        [self report:IDClientStateConnected detail:@"已连接"];
         NSData *hello = [@"{\"hello\":1,\"client\":\"NotifyLink/1.0\"}\n"
                             dataUsingEncoding:NSUTF8StringEncoding];
         [(__bridge NSOutputStream *)_write write:hello.bytes maxLength:hello.length];
@@ -316,7 +369,8 @@ static NSData *IDMakeSilentWAV(void) {
       if (!_read && !_write) break;    // 已经拆过了，别重复排重连
       if (!_wanted) break;
       NSString *why = stream.streamError.localizedDescription ?: @"未知错误";
-      [self report:[NSString stringWithFormat:@"断开（%@），3 秒后重连", why]];
+      [self report:IDClientStateDisconnected
+            detail:[NSString stringWithFormat:@"断开（%@），3 秒后重连", why]];
       [self teardown];
       [self retry];
       break;
@@ -324,7 +378,7 @@ static NSData *IDMakeSilentWAV(void) {
     case NSStreamEventEndEncountered: {
       if (!_read && !_write) break;
       if (!_wanted) break;
-      [self report:@"断开，3 秒后重连"];
+      [self report:IDClientStateDisconnected detail:@"断开，3 秒后重连"];
       [self teardown];
       [self retry];
       break;
@@ -365,6 +419,7 @@ static NSData *IDMakeSilentWAV(void) {
   UISwitch *_auto;
   UIButton *_connect;
   UILabel *_status;
+  UILabel *_diag;
   IDClient *_client;
 }
 
@@ -410,10 +465,25 @@ static NSData *IDMakeSilentWAV(void) {
   [stack addArrangedSubview:_connect];
 
   _status = [self caption:@"未连接"];
+  _status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+  [self applyState:IDClientStateDisconnected detail:@"未连接"];
   [stack addArrangedSubview:_status];
+
+  _diag = [self caption:@"iOS 通知权限：查询中…\n收到 0 条"];
+  [stack addArrangedSubview:_diag];
 
   [stack addArrangedSubview:[self caption:@"保活：本 app 靠静音音频留在后台，耗电会比平时多一点；"
                                             "不想常驻就在多任务里划掉它。"]];
+
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(onDiagEvent:)
+                                               name:IDNotifyStateChanged
+                                             object:nil];
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(onDiagEvent:)
+                                               name:UIApplicationDidBecomeActiveNotification
+                                             object:nil];
+  [self refreshDiag];
 
   [NSLayoutConstraint activateConstraints:@[
     [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
@@ -436,7 +506,7 @@ static NSData *IDMakeSilentWAV(void) {
     _client.delegate = nil;
     _client = nil;
     [self setConnectTitle:@"连接"];
-    _status.text = @"未连接";
+    [self applyState:IDClientStateDisconnected detail:@"未连接"];
     [IDKeepAlive stop];
     return;
   }
@@ -457,8 +527,60 @@ static NSData *IDMakeSilentWAV(void) {
   [self setConnectTitle:@"断开"];
 }
 
-- (void)clientStateChanged:(NSString *)state {
-  _status.text = state;
+- (void)client:(IDClient *)client state:(IDClientState)state detail:(NSString *)detail {
+  [self applyState:state detail:detail];
+}
+
+- (void)applyState:(IDClientState)state detail:(NSString *)detail {
+  _status.text = detail.length ? detail : @"未连接";
+  switch (state) {
+    case IDClientStateConnected:
+      _status.textColor = UIColor.systemGreenColor;
+      break;
+    case IDClientStateConnecting:
+      // 浅色背景上纯黄看不清，用偏橙的黄色。
+      _status.textColor = [UIColor colorWithRed:0.86 green:0.55 blue:0.0 alpha:1.0];
+      break;
+    default:
+      _status.textColor = UIColor.systemRedColor;
+      break;
+  }
+}
+
+- (void)onDiagEvent:(NSNotification *)note {
+  [self refreshDiag];
+}
+
+- (void)refreshDiag {
+  __weak NotifyLinkController *weakSelf = self;
+  [[UNUserNotificationCenter currentNotificationCenter]
+      getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+    NSString *auth;
+    switch (settings.authorizationStatus) {
+      case UNAuthorizationStatusAuthorized:
+      case UNAuthorizationStatusProvisional:
+      case UNAuthorizationStatusEphemeral:
+        auth = @"已允许";
+        break;
+      case UNAuthorizationStatusDenied:
+        auth = @"已拒绝（去 设置 → 通知 → 通知桥 里打开）";
+        break;
+      default:
+        auth = @"未申请";
+        break;
+    }
+    NSString *authText = auth;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NotifyLinkController *me = weakSelf;
+      if (!me) return;
+      me->_diag.text = [NSString stringWithFormat:@"iOS 通知权限：%@\n%@",
+                        authText, [[IDNotifier shared] diagSummary]];
+    });
+  }];
+}
+
+- (void)dealloc {
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
 // UIButton.configuration 的 getter 返回副本，改它的字段不会生效，必须整份写回。

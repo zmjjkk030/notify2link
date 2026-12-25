@@ -2,6 +2,7 @@
 package dev.idroid.notifylink;
 
 import android.app.Notification;
+import android.content.ComponentName;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
@@ -25,10 +26,25 @@ public final class NotifyListener extends NotificationListenerService {
     /** 有些 app 的正文能到几万字，截断免得一帧把 socket 缓冲和 iOS 内存顶爆。 */
     private static final int MAX_TEXT = 2000;
 
+    /** 系统是否真的绑定了监听器；「已授权」只代表设置，不代表服务活着。 */
+    private static volatile boolean connected;
+
     private final Map<String, String> labels = new HashMap<>();
 
+    static boolean isConnected() {
+        return connected;
+    }
+
     @Override public void onListenerConnected() {
+        connected = true;
         Log.i(TAG, "notification listener connected");
+    }
+
+    @Override public void onListenerDisconnected() {
+        connected = false;
+        Log.i(TAG, "notification listener disconnected");
+        // 被系统踢掉后请求重建；没有授权时这个请求会失败，无副作用。
+        requestRebind(new ComponentName(this, NotifyListener.class));
     }
 
     @Override public void onNotificationPosted(StatusBarNotification sbn) {

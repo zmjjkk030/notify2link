@@ -201,15 +201,16 @@ NotifyLink: notification permission granted=1 error=(null)
 | workflow | runner | 产物 | 触发 |
 |---|---|---|---|
 | `build-apk` | `ubuntu-latest` | `NotifyLink-apk`（`app-debug.apk`） | 手动 / 改 `android/**` |
-| `build-ipa` | `macos-15` | `NotifyLink-ipa`（`NotifyLink.ipa` + sha256） | 手动 / 改 `ios/**` |
+| `build-ipa` | `ubuntu-latest` | `NotifyLink-ipa`（`NotifyLink.ipa` + sha256） | 手动 / 改 `ios/**` |
 
 步骤：推到 GitHub → 仓库 **Actions** 页 → 左边选 workflow → **Run workflow** → 跑完在该次运行页面底部 **Artifacts** 下载。
 
 要点：
 
-- **公开仓库免费**；私有仓库按 macOS $0.062/分钟计费（Free 的 $12 额度约 190 次）。
+- **公开仓库免费**；私有仓库按分钟计费。
 - `build-apk` 不需要提交 gradle wrapper 二进制，workflow 用 `gradle/actions/setup-gradle` 装 Gradle 8.9。
-- `build-ipa` 的 ad-hoc 签名**不保证被 iDroid 接受**。如果装不上，优先怀疑签名：换 [Theos](https://theos.dev/docs/installation-linux) + `ldid -S`（WSL 里也能跑，且能在 `ubuntu-latest` 上构建，成本只有 macOS 的 1/10）。
-- `macos-15` 计划 2027-11-29 退役，到时候把 `runs-on` 改成新的 macOS 标签。
+- `build-ipa` 在 `ubuntu-latest` 上用 Theos 的 Linux iOS 工具链（clang + ld64 + ldid）交叉编译，用 `ios/build-ipa-linux.sh` 打包；不再依赖 macOS runner。
+- `build-ipa` 的 ad-hoc 签名（`ldid -S`）**不保证被 iDroid 接受**。如果装不上，优先怀疑签名；本机有 Mac 时仍可用 `ios/build.sh`（`codesign`）对比验证。
+- 工具链/SDK 的下载地址在 workflow 里写死了版本；升级时改 `test-210562a` / `master-146e41f` / `iPhoneOS16.5.sdk` 即可。
 
 > （注：部分内容由豆包 AI 生成）

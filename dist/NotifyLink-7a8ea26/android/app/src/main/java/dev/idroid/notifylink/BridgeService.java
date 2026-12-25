@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.idroid.notifylink;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.Service;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.IBinder;
+import android.util.Log;
+
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArraySet;
+
+/**
+ * 前台服务 + 127.0.0.1:8765 上的一行一条 JSON。
+ *
+ * iDroid 的 guest 网络直通宿主 socket（kernel/bsd_net.cpp:2654 的 connect 就是 host(connect(...))），
+ * 所以 iOS 里连 127.0.0.1:8765 命中的就是这个服务，不需要局域网也不需要 root。
+ * 只绑 loopback，不对外暴露。
+ */
+public final class BridgeService extends Service {
+    static final int PORT = 8765;
+
+    private static final String TAG = "NotifyBridge";
+    private static final String CHANNEL = "bridge";
+    private static final int NOTICE_ID = 1;
+    private static final int REPLAY = 20;
+    /** 20 秒没数据就发一行 ping：顺手探活，也让对端知道连接还活着。 */
+    private static final long HEARTBEAT_MS = 20_000L;
+
+    private static volatile BridgeService instance;
+    private static volatile String lastError;
+
+    /**
+     * 最近 REPLAY 条，静态持有：服务被系统杀掉再起来，iOS 重连时还能补发，
+     * 不依赖服务实例还活着。
+     */
+    private static final Deque<String> RECENT = new ArrayDeque<>();
+
+    private final Set<Client> clients = new CopyOnWriteArraySet<>();
+    private volatile boolean running;
+    private volatile ServerSocket server;
+
+    static boolean isRunning() {
+        BridgeService s = instance;
+        return s != null && s.running;
+    }
+
+    /** 绑定失败之类的错误，给界面显示用。 */
+    static String lastError() {
+        return lastError;
+    }
+
+    /** 通知监听器把一行 JSON 交过来；服务没起来也先记着，起来后补发。 */
+    static void publish(String line) {
+        synchronized (RECENT) {
+            while (RECENT.size() >= REPLAY) RECENT.removeFirst();
+            RECENT.addLast(line);
+        }
+        BridgeService s = instance;
+        if (s != null) s.broadcast(line);
+    }
+
+    private static List<String> snapshot() {
+        synchronized (RECENT) {
+            return new ArrayList<>(RECENT);
+        }
+    }
+
+    @Override public void onCreate() {
+        super.onCreate();
+        instance = this;
+        startForegroundNotice();
+        try {
+            ServerSocket ss = new ServerSocket();
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), PORT), 4);
+            server = ss;
+            lastError = null;
+            running = true;
+            Thread accept = new Thread(this::acceptLoop, "bridge-accept");
+            accept.setDaemon(true);
+            accept.start();
+            Log.i(TAG, "listening on 127.0.0.1:" + PORT);
+        } catch (IOException e) {
+            lastError = "绑定 127.0.0.1:" + PORT + " 失败（端口被占用？）：" + e.getMessage();
+            running = false;
+            Log.w(TAG, "cannot bind 127.0.0.1:" + PORT, e);
+            stopSelf();
+        }
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        return START_STICKY;
+    }
+
+    @Override public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override public void onDestroy() {
+        running = false;
+        for (Client c : clients) c.close();
+        clients.clear();
+        try {
+            if (server != null) server.close();
+        } catch (IOException ignored) {
+        }
+        server = null;
+        instance = null;
+        super.onDestroy();
+    }
+
+    // ---- 服务端 ------------------------------------------------------------
+
+    private void acceptLoop() {
+        ServerSocket ss = server;
+        while (running && ss != null) {
+            Socket socket;
+            try {
+                socket = ss.accept();
+            } catch (IOException e) {
+                if (running) Log.w(TAG, "accept ended", e);
+                break;
+            }
+            try {
+                socket.setTcpNoDelay(true);
+            } catch (IOException ignored) {
+            }
+            Client client = new Client(socket);
+            clients.add(client);
+            Thread thread = new Thread(client, "bridge-client");
+            thread.setDaemon(true);
+            thread.start();
+            client.offer("{\"hello\":1,\"replay\":" + REPLAY + "}");
+            for (String line : snapshot()) client.offer(line);
+        }
+    }
+
+    private void broadcast(String line) {
+        for (Client c : clients) c.offer(line);
+    }
+
+    private final class Client implements Runnable {
+        private final Socket socket;
+        private final Deque<String> queue = new ArrayDeque<>();
+        private boolean closed;
+
+        Client(Socket socket) {
+            this.socket = socket;
+        }
+
+        synchronized void offer(String line) {
+            if (closed) return;
+            if (queue.size() >= 200) queue.removeFirst();  // 客户端跟不上就丢最老的
+            queue.addLast(line);
+            notifyAll();
+        }
+
+        @Override public void run() {
+            long lastWrite = System.currentTimeMillis();
+            try (BufferedWriter out = new BufferedWriter(new OutputStreamWriter(
+                    socket.getOutputStream(), StandardCharsets.UTF_8))) {
+                while (running) {
+                    String line = null;
+                    synchronized (this) {
+                        long deadline = lastWrite + HEARTBEAT_MS;
+                        while (queue.isEmpty() && !closed && running) {
+                            long waitMs = deadline - System.currentTimeMillis();
+                            if (waitMs <= 0) break;
+                            wait(waitMs);
+                        }
+                        if (closed || !running) return;
+                        if (!queue.isEmpty()) line = queue.removeFirst();
+                    }
+                    if (line == null) line = "{\"ping\":" + System.currentTimeMillis() + "}";
+                    out.write(line);
+                    out.write('\n');
+                    out.flush();
+                    lastWrite = System.currentTimeMillis();
+                }
+            } catch (Exception ignored) {
+                // 客户端断开是常态
+            } finally {
+                close();
+            }
+        }
+
+        void close() {
+            synchronized (this) {
+                closed = true;
+                notifyAll();
+            }
+            clients.remove(this);
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    // ---- 前台通知 ----------------------------------------------------------
+
+    private void startForegroundNotice() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= 26) {
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, "通知桥",
+                    NotificationManager.IMPORTANCE_LOW));
+        }
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, CHANNEL)
+                : new Notification.Builder(this);
+        Notification notice = builder
+                .setContentTitle("通知桥运行中")
+                .setContentText("宿主通知会转发到 iDroid，端口 " + PORT)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setOngoing(true)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .build();
+        // targetSdk 34+ 必须带类型，否则 startForeground 抛 MissingForegroundServiceTypeException
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTICE_ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTICE_ID, notice);
+        }
+    }
+}

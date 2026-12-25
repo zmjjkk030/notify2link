@@ -19,12 +19,17 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.Deque;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+
+import org.json.JSONObject;
 
 /**
  * 前台服务 + 127.0.0.1:8765 上的一行一条 JSON。
@@ -59,6 +64,28 @@ public final class BridgeService extends Service {
     static boolean isRunning() {
         BridgeService s = instance;
         return s != null && s.running;
+    }
+
+    /** 当前连着的 iOS 客户端数量，界面拿来判断「到底有没有人连上来」。 */
+    static int clientCount() {
+        BridgeService s = instance;
+        return s == null ? 0 : s.clients.size();
+    }
+
+    /** 界面上的「发送测试通知」：不经过 NotificationListener，直接走 socket。 */
+    static void publishTest() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("id", "test-" + System.currentTimeMillis());
+            o.put("pkg", "dev.idroid.test");
+            o.put("app", "测试");
+            o.put("title", "测试通知");
+            o.put("text", "来自宿主 " + new SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+                    .format(new Date()));
+            o.put("time", System.currentTimeMillis());
+            publish(o.toString());
+        } catch (Exception ignored) {
+        }
     }
 
     /** 绑定失败之类的错误，给界面显示用。 */

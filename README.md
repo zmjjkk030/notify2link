@@ -37,7 +37,7 @@ iDroid 的 guest 网络是**直通宿主 socket** 的：`kernel/bsd_net.cpp:2654
    ```sh
    cd ios && sh build.sh        # macOS + Xcode → build/NotifyLink.ipa
    ```
-   没 Mac 就把仓库推到 GitHub，用 Actions 的 macOS runner（`ios/build-ipa.yml`）。
+   没 Mac 就把仓库推到 GitHub，用 Actions 的 ubuntu runner（Theos 工具链 + `ldid`，`.github/workflows/build-ipa.yml`）。
 
 3. **装进 iDroid**
    ```sh
@@ -77,8 +77,9 @@ iOS → 宿主（现在只有握手和心跳，留着以后做回跳/已读）�
 | `ios/NotifyLink.m` | 连接、解析、发本地通知、静音保活、开关界面 |
 | `ios/Info.plist` | 清单（`UIBackgroundModes: audio`、场景启动、图标） |
 | `ios/AppIcon/` | 桌面图标（`@2x` / `@3x` 两张 PNG） |
-| `ios/build.sh` | 一条命令出 ipa |
-| `.github/workflows/build-ipa.yml` | 没 Mac 时用 GitHub Actions 出 ipa |
+| `ios/build.sh` | macOS 上一条命令出 ipa |
+| `ios/build-ipa-linux.sh` | Linux 上用 Theos 工具链 + `ldid` 出 ipa |
+| `.github/workflows/build-ipa.yml` | 没 Mac 时用 GitHub Actions（ubuntu）出 ipa |
 | `.github/workflows/build-apk.yml` | 没 JDK / Android SDK 时用 GitHub Actions 出 APK |
 | `REVIEW.md` | 工程检查报告：原来缺什么、修了什么、Actions 可行性 |
 

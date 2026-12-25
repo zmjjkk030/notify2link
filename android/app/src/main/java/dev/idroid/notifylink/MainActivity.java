@@ -76,6 +76,14 @@ public final class MainActivity extends Activity {
         });
         root.addView(toggle);
 
+        Button test = new Button(this);
+        test.setText("发送测试通知");
+        test.setOnClickListener(v -> {
+            BridgeService.publishTest();
+            status.post(refresh);
+        });
+        root.addView(test);
+
         status = new TextView(this);
         status.setPadding(0, pad, 0, 0);
         root.addView(status);
@@ -117,6 +125,8 @@ public final class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         sb.append("服务：").append(BridgeService.isRunning() ? "运行中" : "未运行").append('\n');
         sb.append("通知使用权：").append(hasAccess() ? "已授权" : "未授权").append('\n');
+        sb.append("通知监听：").append(NotifyListener.isConnected() ? "已连接" : "未连接").append('\n');
+        sb.append("iOS 客户端：").append(BridgeService.clientCount()).append(" 个\n");
         sb.append("iOS 端地址：127.0.0.1:").append(BridgeService.PORT);
         String error = BridgeService.lastError();
         if (error != null) sb.append('\n').append("错误：").append(error);
