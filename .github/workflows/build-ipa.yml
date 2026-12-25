@@ -1,1 +1,58 @@
 
+name: build-ipa
+
+# 没有 Mac 时走这条路：GitHub 的 macOS runner 上编译 + ad-hoc 签名。
+# 产物是可直接装进 iDroid 的 ipa（Actions 页面右下角 Artifacts 下载）。
+#
+# 前提：仓库根目录 = 本项目根目录，ios/ 是它的子目录。
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ipa.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 打印工具链
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          echo "iOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          xcrun -sdk iphoneos clang --version | head -1
+
+      - name: 编 ipa
+        run: bash ios/build.sh
+
+      - name: 校验产物
+        run: |
+          set -eu
+          ls -l ios/build/NotifyLink.ipa
+          unzip -l ios/build/NotifyLink.ipa
+          unzip -p ios/build/NotifyLink.ipa Payload/NotifyLink.app/Info.plist > "$RUNNER_TEMP/Info.plist"
+          plutil -lint "$RUNNER_TEMP/Info.plist"
+          shasum -a 256 ios/build/NotifyLink.ipa
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NotifyLink-ipa
+          path: |
+            ios/build/NotifyLink.ipa
+            ios/build/NotifyLink.ipa.sha256
+          if-no-files-found: error
+          # artifact 不可变：不加 overwrite，重跑同一个 run 会因同名冲突失败
+          overwrite: true
