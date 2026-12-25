@@ -128,9 +128,13 @@ static NSData *IDMakeSilentWAV(void) {
   if (![ident isKindOfClass:[NSString class]] || ident.length == 0) {
     ident = [NSString stringWithFormat:@"%@|%@", payload[@"pkg"] ?: @"", payload[@"time"] ?: @""];
   }
+  // 补发/重连会重放同样的 payload：用「id+时间+标题+正文」去重。
+  // 只按 id 去重会误杀同一通知 key 的正文更新（聊天 app 常复用 key）。
+  NSString *fingerprint = [NSString stringWithFormat:@"%@|%@|%@|%@",
+      ident, payload[@"time"] ?: @"", payload[@"title"] ?: @"", payload[@"text"] ?: @""];
   @synchronized (_seen) {
-    if ([_seen containsObject:ident]) return;
-    [_seen addObject:ident];
+    if ([_seen containsObject:fingerprint]) return;
+    [_seen addObject:fingerprint];
     while (_seen.count > 200) [_seen removeObjectAtIndex:0];
   }
 
@@ -145,8 +149,11 @@ static NSData *IDMakeSilentWAV(void) {
   content.threadIdentifier = payload[@"pkg"] ?: @"host";
   content.userInfo = payload;
 
+  // 每次新内容都用新的通知标识，避免同 key 的更新把旧横幅静默替换掉。
   UNNotificationRequest *request =
-      [UNNotificationRequest requestWithIdentifier:ident content:content trigger:nil];
+      [UNNotificationRequest requestWithIdentifier:[NSUUID UUID].UUIDString
+                                            content:content
+                                            trigger:nil];
   [[UNUserNotificationCenter currentNotificationCenter]
       addNotificationRequest:request
        withCompletionHandler:^(NSError *error) {
@@ -185,6 +192,7 @@ static NSData *IDMakeSilentWAV(void) {
   NSMutableData *_buffer;
   BOOL _wanted;   // 用户希望保持连接（断开后要不要自动重连，看这个）
   BOOL _open;     // 当前这条连接已经通了
+  NSUInteger _gen; // 连接代数：teardown 时 +1，让旧的 6 秒超时回调失效
 }
 
 - (instancetype)init {
@@ -199,6 +207,7 @@ static NSData *IDMakeSilentWAV(void) {
 - (void)connect {
   _wanted = YES;
   [self teardown];
+  NSUInteger gen = _gen;
   [_buffer setData:[NSData data]];   // 清掉上一次断线残留的半截行
 
   CFStringRef host = (__bridge CFStringRef)_host;
@@ -227,7 +236,9 @@ static NSData *IDMakeSilentWAV(void) {
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
                  dispatch_get_main_queue(), ^{
     IDClient *me = weakSelf;
-    if (!me || me->_open || !me->_wanted) return;
+    // 只认自己这一次连接的定时器：重连/断线后旧定时器必须失效，否则状态会被
+    // 「连接超时」反复覆盖，还会把正在建立的新连接拆掉。
+    if (!me || me->_gen != gen || me->_open || !me->_wanted) return;
     [me report:@"连接超时，3 秒后重试"];
     [me teardown];
     [me retry];
@@ -242,14 +253,19 @@ static NSData *IDMakeSilentWAV(void) {
 
 // 只拆连接，不改「想不想连」的意图。
 - (void)teardown {
+  _gen++;
   _open = NO;
   if (_read) {
-    [(__bridge NSInputStream *)_read close];
+    NSInputStream *in = (__bridge NSInputStream *)_read;
+    in.delegate = nil;
+    [in close];
     CFRelease(_read);
     _read = NULL;
   }
   if (_write) {
-    [(__bridge NSOutputStream *)_write close];
+    NSOutputStream *out = (__bridge NSOutputStream *)_write;
+    out.delegate = nil;
+    [out close];
     CFRelease(_write);
     _write = NULL;
   }
@@ -274,6 +290,9 @@ static NSData *IDMakeSilentWAV(void) {
 }
 
 - (void)stream:(NSStream *)stream handleEvent:(NSStreamEvent)event {
+  // 已拆掉的旧流还可能把事件送过来，一律忽略，免得触发重复的重连。
+  if (stream != (__bridge NSStream *)_read && stream != (__bridge NSStream *)_write) return;
+
   switch (event) {
     case NSStreamEventOpenCompleted: {
       if (stream == (__bridge NSStream *)_write) {
@@ -293,9 +312,17 @@ static NSData *IDMakeSilentWAV(void) {
       [self drainLines];
       break;
     }
-    case NSStreamEventErrorOccurred:
-    case NSStreamEventEndEncountered: {
+    case NSStreamEventErrorOccurred: {
       if (!_read && !_write) break;    // 已经拆过了，别重复排重连
+      if (!_wanted) break;
+      NSString *why = stream.streamError.localizedDescription ?: @"未知错误";
+      [self report:[NSString stringWithFormat:@"断开（%@），3 秒后重连", why]];
+      [self teardown];
+      [self retry];
+      break;
+    }
+    case NSStreamEventEndEncountered: {
+      if (!_read && !_write) break;
       if (!_wanted) break;
       [self report:@"断开，3 秒后重连"];
       [self teardown];
