@@ -23,6 +23,7 @@ mkdir -p "$APP"
 xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min="$MIN_IOS" \
   -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter \
   -framework Foundation -framework UIKit -framework UserNotifications -framework AVFoundation \
+  -framework QuartzCore \
   NotifyLink.m -o "$APP/NotifyLink"
 
 cp Info.plist "$APP/Info.plist"
