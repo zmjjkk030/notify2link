@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'dev.idroid.notifylink'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "dev.idroid.notifylink"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0"
+    }
+
+    buildTypes {
+        debug {
+            // 侧载用，不做混淆，产物在 app/build/outputs/apk/debug/app-debug.apk
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            // 自签侧载，不配 signingConfig 时产物是 unsigned；要装就用 debug 包。
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        // 侧载小工具，lint 不阻塞出包
+        abortOnError false
+    }
+}
+
+// 无第三方依赖：org.json、通知、前台服务全部来自框架。
