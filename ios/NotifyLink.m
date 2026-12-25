@@ -202,8 +202,17 @@ static NSData *IDMakeSilentWAV(void) {
   [_buffer setData:[NSData data]];   // 清掉上一次断线残留的半截行
 
   CFStringRef host = (__bridge CFStringRef)_host;
-  if (!CFStreamCreatePairWithSocketToHost(kCFAllocatorDefault, host,
-                                          (UInt32)_port, &_read, &_write)) {
+  CFStringRef host = (__bridge CFStringRef)_host;
+  // 这个函数返回 void，不能拿返回值判断成败；看两个流指针有没有被创建出来。
+  CFStreamCreatePairWithSocketToHost(kCFAllocatorDefault, host,
+                                     (UInt32)_port, &_read, &_write);
+  if (!_read || !_write) {
+    if (_read) { CFRelease(_read); _read = NULL; }
+    if (_write) { CFRelease(_write); _write = NULL; }
+    [self report:@"创建连接失败"];
+    [self retry];
+    return;
+  }
     [self report:@"创建连接失败"];
     [self retry];
     return;
