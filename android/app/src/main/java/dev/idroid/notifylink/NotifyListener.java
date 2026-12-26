@@ -13,6 +13,7 @@ import android.util.Log;
 import org.json.JSONObject;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
@@ -30,6 +31,13 @@ public final class NotifyListener extends NotificationListenerService {
     private static volatile boolean connected;
 
     private final Map<String, String> labels = new HashMap<>();
+
+    /** 每个通知 key 上次发过的内容，原样重复刷新时不再发送；最多记 100 条。 */
+    private final Map<String, String> sent = new LinkedHashMap<String, String>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, String> e) {
+            return size() > 100;
+        }
+    };
 
     static boolean isConnected() {
         return connected;
@@ -66,6 +74,9 @@ public final class NotifyListener extends NotificationListenerService {
 
         String pkg = sbn.getPackageName();
         if (pkg == null || pkg.equals(getPackageName())) return;
+
+        String fingerprint = n.when + "\n" + title + "\n" + body;
+        if (fingerprint.equals(sent.put(sbn.getKey(), fingerprint))) return;
 
         try {
             JSONObject o = new JSONObject();

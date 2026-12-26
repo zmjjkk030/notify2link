@@ -7,191 +7,238 @@ import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
-import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
 
-/** 一个页面：授权入口 + 白名单 + 启停 + 状态。 */
+/** 状态卡 + 授权清单 + 启停 + 最近一条。只在前台可见时刷新。 */
 public final class MainActivity extends Activity {
-    private static final int REQ_POST_NOTIF = 100;
+    private static final long REFRESH_MS = 2000L;
+    private static final int BG = 0xFF0F1626, CARD = 0xFF1B2438, BLUE = 0xFF2B62E8,
+            GREEN = 0xFF1F8A5B, AMBER = 0xFFFFC266, DIM = 0xFF9AA7C0;
 
-    private volatile boolean blasting;
-    private TextView status;
+    private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+    private LinearLayout root, hero;
+    private TextView heroTitle, heroSub, accessRow, batteryRow, noticeRow, recent;
     private Button toggle;
+    private volatile boolean blasting;
 
     private final Runnable refresh = new Runnable() {
         @Override public void run() {
-            status.setText(statusText());
-            toggle.setText(BridgeService.isRunning() ? "停止桥接" : "启动桥接");
-            status.postDelayed(this, 1000);
+            render();
+            root.postDelayed(this, REFRESH_MS);
         }
     };
 
-    @Override protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
+    @Override protected void onCreate(Bundle state) {
+        setTheme(android.R.style.Theme_DeviceDefault_NoActionBar);
+        super.onCreate(state);
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (20 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad, pad, pad);
-        root.setGravity(Gravity.START);
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(BG);
+        scroll.setFitsSystemWindows(true); // Android 15 默认全面屏，避免被状态栏盖住
+        root = column();
+        root.setPadding(dp(20), dp(20), dp(20), dp(20));
+        scroll.addView(root);
 
-        TextView title = new TextView(this);
-        title.setText("通知桥");
-        title.setTextSize(24);
-        root.addView(title);
+        hero = column();
+        hero.setPadding(dp(20), dp(24), dp(20), dp(24));
+        heroTitle = label(hero, 28, Color.WHITE);
+        heroSub = label(hero, 14, Color.WHITE);
+        add(root, hero);
 
-        TextView hint = new TextView(this);
-        hint.setText("把本机通知转发到 iDroid 里，端口 " + BridgeService.PORT
-                + "，只绑 127.0.0.1。先授权、再启动。");
-        hint.setPadding(0, pad / 2, 0, pad);
-        root.addView(hint);
-
-        Button grant = new Button(this);
-        grant.setText("打开通知使用权");
-        grant.setOnClickListener(v -> startActivity(
-                new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
-        root.addView(grant);
-
-        Button battery = new Button(this);
-        battery.setText("加入电池优化白名单");
-        battery.setOnClickListener(v -> openBatteryWhitelist());
-        root.addView(battery);
-
-        toggle = new Button(this);
-        toggle.setOnClickListener(v -> {
-            Intent intent = new Intent(this, BridgeService.class);
-            if (BridgeService.isRunning()) {
-                stopService(intent);
-            } else if (Build.VERSION.SDK_INT >= 26) {
-                startForegroundService(intent);
-            } else {
-                startService(intent);
-            }
-            status.post(refresh);
+        toggle = button("", BLUE, v -> {
+            Intent i = new Intent(this, BridgeService.class);
+            if (BridgeService.isRunning()) stopService(i);
+            else startForegroundService(i);
+            refreshNow();
         });
-        root.addView(toggle);
+        add(root, toggle);
 
-        Button test = new Button(this);
-        test.setText("发送测试通知");
-        test.setOnClickListener(v -> {
+        accessRow = row(v -> open(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
+        batteryRow = row(v -> openBattery());
+        noticeRow = row(v -> open(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())));
+
+        recent = label(root, 14, DIM);
+        recent.setPadding(0, dp(20), 0, dp(8));
+
+        add(root, button("发送测试通知", CARD, v -> {
             BridgeService.publishTest();
-            status.post(refresh);
-        });
-        root.addView(test);
+            refreshNow();
+        }));
+        add(root, button("连续测试 60 秒", CARD, v -> blast()));
 
-        Button blast = new Button(this);
-        blast.setText("连续测试 60 秒（每 5 秒一条）");
-        blast.setOnClickListener(v -> {
-            if (blasting) return;
-            blasting = true;
-            new Thread(() -> {
-                try {
-                    for (int i = 0; i < 12; i++) {
-                        BridgeService.publishTest();
-                        Thread.sleep(5000);
-                    }
-                } catch (InterruptedException ignored) {
-                } finally {
-                    blasting = false;
+        setContentView(scroll);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 100);
+        }
+    }
+
+    private void render() {
+        boolean running = BridgeService.isRunning();
+        boolean access = hasAccess();
+        boolean listening = NotifyListener.isConnected();
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        PowerManager pm = getSystemService(PowerManager.class);
+        int clients = BridgeService.clientCount();
+        String error = BridgeService.lastError();
+
+        String title, sub;
+        int color = CARD;
+        if (error != null) { title = "启动失败"; sub = error; }
+        else if (!access) { title = "需要通知使用权"; sub = "点下面第一项去授权"; }
+        else if (!listening) { title = "监听未连接"; sub = "把通知使用权关掉再打开，或重启手机"; }
+        else if (!running) { title = "桥接已停止"; sub = "点“启动桥接”开始转发"; }
+        else if (clients == 0) { title = "等待 iDroid 连接"; sub = "127.0.0.1:" + BridgeService.PORT; }
+        else { title = "正在转发"; sub = "已连接 " + clients + " 个 iOS 客户端"; color = GREEN; }
+        heroTitle.setText(title);
+        heroSub.setText(sub);
+        hero.setBackground(round(color));
+        toggle.setText(running ? "停止桥接" : "启动桥接");
+
+        check(accessRow, "通知使用权", access);
+        check(batteryRow, "电池优化白名单", pm.isIgnoringBatteryOptimizations(getPackageName()));
+        check(noticeRow, "常驻通知权限", nm.areNotificationsEnabled());
+
+        String last = BridgeService.lastPublished();
+        recent.setText(last == null ? "还没有发送过通知"
+                : "最近发送 " + clock.format(new Date(BridgeService.lastPublishedAt())) + "\n" + last);
+    }
+
+    /** 先移除再投递：保证任何时候只有一个刷新循环。 */
+    private void refreshNow() {
+        root.removeCallbacks(refresh);
+        root.post(refresh);
+    }
+
+    private void blast() {
+        if (blasting) return;
+        blasting = true;
+        new Thread(() -> {
+            try {
+                for (int i = 0; i < 12; i++) {
+                    BridgeService.publishTest();
+                    Thread.sleep(5000);
                 }
-            }, "bridge-selftest").start();
-            status.post(refresh);
-        });
-        root.addView(blast);
-
-        status = new TextView(this);
-        status.setPadding(0, pad, 0, 0);
-        root.addView(status);
-
-        setContentView(root);
-        ensureNotificationPermission();
-    }
-
-    // 国产 ROM 不看这个开关，但原生 Android 上不加白名单照样会被 Doze 掐掉。
-    private void openBatteryWhitelist() {
-        try {
-            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                    Uri.parse("package:" + getPackageName())));
-        } catch (ActivityNotFoundException e) {
-            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-        }
-    }
-
-    // Android 13+ 前台服务通知要 POST_NOTIFICATIONS，不给则常驻通知不显示。
-    private void ensureNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission("android.permission.POST_NOTIFICATIONS")
-                        != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_POST_NOTIF);
-        }
+            } catch (InterruptedException ignored) {
+            } finally {
+                blasting = false;
+            }
+        }, "bridge-selftest").start();
     }
 
     @Override protected void onResume() {
         super.onResume();
-        // 系统有时授权了却没绑定监听器（或之前把它解绑了），回前台时主动请求一次重建。
         if (hasAccess() && !NotifyListener.isConnected()) {
-            try {
-                NotificationListenerService.requestRebind(new ComponentName(this, NotifyListener.class));
-            } catch (Exception ignored) {
-            }
+            NotificationListenerService.requestRebind(new ComponentName(this, NotifyListener.class));
         }
-        status.post(refresh);
+        refreshNow();
     }
 
     @Override protected void onPause() {
         super.onPause();
-        status.removeCallbacks(refresh);
-    }
-
-    private String statusText() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("服务：").append(BridgeService.isRunning() ? "运行中" : "未运行").append('\n');
-        sb.append("通知使用权：").append(hasAccess() ? "已授权" : "未授权").append('\n');
-        boolean listening = NotifyListener.isConnected();
-        sb.append("通知监听：").append(listening ? "已连接" : "未连接");
-        if (!listening && hasAccess()) {
-            sb.append("（授权了但系统没绑定：把通知使用权关掉再打开，或重启手机）");
-        }
-        sb.append('\n');
-        sb.append("iOS 客户端：").append(BridgeService.clientCount()).append(" 个\n");
-        sb.append("iOS 端地址：127.0.0.1:").append(BridgeService.PORT);
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        sb.append('\n').append("通知权限：")
-                .append(nm != null && nm.areNotificationsEnabled() ? "已允许" : "未允许（前台通知可能不显示）");
-        PowerManager pm = getSystemService(PowerManager.class);
-        boolean batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
-        sb.append('\n').append("电池白名单：").append(batteryOk ? "已加入" : "未加入（后台容易被冻结，点上面的按钮）");
-        String last = BridgeService.lastPublished();
-        long at = BridgeService.lastPublishedAt();
-        String when = at > 0 ? new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date(at)) : "--:--:--";
-        sb.append('\n').append("最近发送（").append(when).append("）：")
-                .append(last == null ? "（还没抓到任何通知）" : last);
-        String error = BridgeService.lastError();
-        if (error != null) sb.append('\n').append("错误：").append(error);
-        return sb.toString();
+        root.removeCallbacks(refresh);
     }
 
     private boolean hasAccess() {
         String flat = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
-        if (TextUtils.isEmpty(flat)) return false;
+        if (flat == null) return false;
         ComponentName me = new ComponentName(this, NotifyListener.class);
         for (String part : flat.split(":")) {
-            ComponentName other = ComponentName.unflattenFromString(part);
-            if (other != null && me.equals(other)) return true;
+            if (me.equals(ComponentName.unflattenFromString(part))) return true;
         }
         return false;
+    }
+
+    private void open(Intent i) {
+        try {
+            startActivity(i);
+        } catch (ActivityNotFoundException e) {
+            startActivity(new Intent(Settings.ACTION_SETTINGS));
+        }
+    }
+
+    private void openBattery() {
+        PowerManager pm = getSystemService(PowerManager.class);
+        if (pm.isIgnoringBatteryOptimizations(getPackageName())) {
+            open(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } else {
+            open(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        }
+    }
+
+    // ---- 视图小工具 --------------------------------------------------------
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    private LinearLayout column() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
+    private GradientDrawable round(int color) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(14));
+        return d;
+    }
+
+    private void add(LinearLayout parent, View child) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2);
+        p.bottomMargin = dp(10);
+        parent.addView(child, p);
+    }
+
+    private TextView label(LinearLayout parent, int sp, int color) {
+        TextView t = new TextView(this);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        parent.addView(t);
+        return t;
+    }
+
+    private Button button(String text, int color, View.OnClickListener click) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setBackground(round(color));
+        b.setMinHeight(dp(52));
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    private TextView row(View.OnClickListener click) {
+        Button b = button("", CARD, click);
+        b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        b.setPadding(dp(16), 0, dp(16), 0);
+        add(root, b);
+        return b;
+    }
+
+    private void check(TextView row, String name, boolean ok) {
+        row.setText(name + (ok ? "：已开启" : "：未开启，点按设置"));
+        row.setTextColor(ok ? Color.WHITE : AMBER);
     }
 }

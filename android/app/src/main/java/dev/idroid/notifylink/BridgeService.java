@@ -45,8 +45,8 @@ public final class BridgeService extends Service {
     private static final String CHANNEL = "bridge";
     private static final int NOTICE_ID = 1;
     private static final int REPLAY = 20;
-    /** 20 秒没数据就发一行 ping：顺手探活，也让对端知道连接还活着。 */
-    private static final long HEARTBEAT_MS = 20_000L;
+    /** 60 秒没数据就发一行 ping（iOS 端读超时须大于 60 秒）：顺手探活，也让对端知道连接还活着。 */
+    private static final long HEARTBEAT_MS = 60_000L;
 
     private static volatile BridgeService instance;
     private static volatile String lastError;
