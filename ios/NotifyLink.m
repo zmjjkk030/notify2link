@@ -61,43 +61,85 @@ static NSData *IDMakeSilentWAV(void) {
 @interface IDKeepAlive : NSObject
 + (void)start;
 + (void)stop;
++ (BOOL)isPlaying;
 @end
 
 @implementation IDKeepAlive {
   AVAudioPlayer *_player;
+  BOOL _started;
 }
 
 + (IDKeepAlive *)shared {
   static IDKeepAlive *shared;
   static dispatch_once_t once;
-  dispatch_once(&once, ^{ shared = [self new]; });
+  dispatch_once(&once, ^{
+    shared = [self new];
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:shared
+           selector:@selector(onInterruption:)
+               name:AVAudioSessionInterruptionNotification
+             object:nil];
+    [nc addObserver:shared
+           selector:@selector(onReset:)
+               name:AVAudioSessionMediaServicesWereResetNotification
+             object:nil];
+  });
   return shared;
 }
 
 + (void)start { [[self shared] start]; }
 + (void)stop { [[self shared] stop]; }
++ (BOOL)isPlaying { return [[self shared] isPlaying]; }
+
+- (BOOL)isPlaying { return _player.playing; }
 
 - (void)start {
+  _started = YES;
   if (_player.playing) return;
+
   AVAudioSession *session = [AVAudioSession sharedInstance];
+  NSError *err = nil;
   [session setCategory:AVAudioSessionCategoryPlayback
            withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                 error:NULL];
-  [session setActive:YES error:NULL];
-  NSError *err = nil;
+                 error:&err];
+  if (err) NSLog(@"NotifyLink: audio category error %@", err);
+  [session setActive:YES error:&err];
+  if (err) NSLog(@"NotifyLink: audio activate error %@", err);
+
   _player = [[AVAudioPlayer alloc] initWithData:IDMakeSilentWAV() error:&err];
-  if (!_player) return;
+  if (!_player) {
+    NSLog(@"NotifyLink: silent player init error %@", err);
+    return;
+  }
   _player.numberOfLoops = -1;
-  _player.volume = 0;
-  [_player play];
+  // 不能真的设 0：iOS 可能认为没在播放音频，进后台约 30 秒后就把 app 挂起。
+  _player.volume = 0.01;
+  [_player prepareToPlay];
+  if (![_player play]) NSLog(@"NotifyLink: silent player failed to start");
 }
 
 - (void)stop {
+  _started = NO;
   [_player stop];
   _player = nil;
   [[AVAudioSession sharedInstance] setActive:NO
                                  withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                                        error:NULL];
+}
+
+- (void)onInterruption:(NSNotification *)note {
+  if (!_started) return;
+  NSNumber *type = note.userInfo[AVAudioSessionInterruptionTypeKey];
+  if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded) {
+    _player = nil;   // 被电话等打断过，旧 player 可能已经废了
+    [self start];
+  }
+}
+
+- (void)onReset:(NSNotification *)note {
+  if (!_started) return;
+  _player = nil;
+  [self start];
 }
 
 @end
@@ -710,8 +752,10 @@ typedef NS_ENUM(NSInteger, IDClientState) {
     dispatch_async(dispatch_get_main_queue(), ^{
       NotifyLinkController *me = weakSelf;
       if (!me) return;
-      me->_diag.text = [NSString stringWithFormat:@"iOS 通知权限：%@\n%@",
-                        authText, [[IDNotifier shared] diagSummary]];
+      me->_diag.text = [NSString stringWithFormat:@"iOS 通知权限：%@\n后台保活音频：%@\n%@",
+                        authText,
+                        [IDKeepAlive isPlaying] ? @"播放中" : @"未播放",
+                        [[IDNotifier shared] diagSummary]];
     });
   }];
 }

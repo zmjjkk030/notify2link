@@ -10,6 +10,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.service.notification.NotificationListenerService;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.widget.Button;
@@ -20,6 +21,7 @@ import android.widget.TextView;
 public final class MainActivity extends Activity {
     private static final int REQ_POST_NOTIF = 100;
 
+    private volatile boolean blasting;
     private TextView status;
     private Button toggle;
 
@@ -84,6 +86,26 @@ public final class MainActivity extends Activity {
         });
         root.addView(test);
 
+        Button blast = new Button(this);
+        blast.setText("连续测试 60 秒（每 5 秒一条）");
+        blast.setOnClickListener(v -> {
+            if (blasting) return;
+            blasting = true;
+            new Thread(() -> {
+                try {
+                    for (int i = 0; i < 12; i++) {
+                        BridgeService.publishTest();
+                        Thread.sleep(5000);
+                    }
+                } catch (InterruptedException ignored) {
+                } finally {
+                    blasting = false;
+                }
+            }, "bridge-selftest").start();
+            status.post(refresh);
+        });
+        root.addView(blast);
+
         status = new TextView(this);
         status.setPadding(0, pad, 0, 0);
         root.addView(status);
@@ -113,6 +135,13 @@ public final class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        // 系统有时授权了却没绑定监听器（或之前把它解绑了），回前台时主动请求一次重建。
+        if (hasAccess() && !NotifyListener.isConnected()) {
+            try {
+                NotificationListenerService.requestRebind(new ComponentName(this, NotifyListener.class));
+            } catch (Exception ignored) {
+            }
+        }
         status.post(refresh);
     }
 
@@ -125,7 +154,12 @@ public final class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         sb.append("服务：").append(BridgeService.isRunning() ? "运行中" : "未运行").append('\n');
         sb.append("通知使用权：").append(hasAccess() ? "已授权" : "未授权").append('\n');
-        sb.append("通知监听：").append(NotifyListener.isConnected() ? "已连接" : "未连接").append('\n');
+        boolean listening = NotifyListener.isConnected();
+        sb.append("通知监听：").append(listening ? "已连接" : "未连接");
+        if (!listening && hasAccess()) {
+            sb.append("（授权了但系统没绑定：把通知使用权关掉再打开，或重启手机）");
+        }
+        sb.append('\n');
         sb.append("iOS 客户端：").append(BridgeService.clientCount()).append(" 个\n");
         sb.append("iOS 端地址：127.0.0.1:").append(BridgeService.PORT);
         String last = BridgeService.lastPublished();
