@@ -2,6 +2,7 @@
 package dev.idroid.notifylink;
 
 import android.app.Activity;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -9,6 +10,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.service.notification.NotificationListenerService;
 import android.text.TextUtils;
@@ -16,6 +18,10 @@ import android.view.Gravity;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 /** 一个页面：授权入口 + 白名单 + 启停 + 状态。 */
 public final class MainActivity extends Activity {
@@ -162,8 +168,17 @@ public final class MainActivity extends Activity {
         sb.append('\n');
         sb.append("iOS 客户端：").append(BridgeService.clientCount()).append(" 个\n");
         sb.append("iOS 端地址：127.0.0.1:").append(BridgeService.PORT);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        sb.append('\n').append("通知权限：")
+                .append(nm != null && nm.areNotificationsEnabled() ? "已允许" : "未允许（前台通知可能不显示）");
+        PowerManager pm = getSystemService(PowerManager.class);
+        boolean batteryOk = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        sb.append('\n').append("电池白名单：").append(batteryOk ? "已加入" : "未加入（后台容易被冻结，点上面的按钮）");
         String last = BridgeService.lastPublished();
-        sb.append('\n').append("最近发送：").append(last == null ? "（还没抓到任何通知）" : last);
+        long at = BridgeService.lastPublishedAt();
+        String when = at > 0 ? new SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(new Date(at)) : "--:--:--";
+        sb.append('\n').append("最近发送（").append(when).append("）：")
+                .append(last == null ? "（还没抓到任何通知）" : last);
         String error = BridgeService.lastError();
         if (error != null) sb.append('\n').append("错误：").append(error);
         return sb.toString();
