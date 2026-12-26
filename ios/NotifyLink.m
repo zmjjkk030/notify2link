@@ -144,6 +144,84 @@ static NSData *IDMakeSilentWAV(void) {
 
 @end
 
+#pragma mark - 历史记录
+
+@interface IDHistoryStore : NSObject
++ (instancetype)shared;
+- (NSArray<NSDictionary *> *)entries;
+- (void)add:(NSDictionary *)payload;
+- (void)clear;
+@end
+
+@implementation IDHistoryStore {
+  NSMutableArray<NSDictionary *> *_entries;
+  NSURL *_url;
+}
+
++ (instancetype)shared {
+  static IDHistoryStore *shared;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ shared = [self new]; });
+  return shared;
+}
+
+- (instancetype)init {
+  if ((self = [super init])) {
+    _entries = [NSMutableArray array];
+    NSURL *docs = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
+                                                          inDomains:NSUserDomainMask] firstObject];
+    _url = [docs URLByAppendingPathComponent:@"history.json"];
+    NSData *data = [NSData dataWithContentsOfURL:_url];
+    if (data) {
+      id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+      if ([obj isKindOfClass:[NSArray class]]) {
+        [_entries addObjectsFromArray:(NSArray *)obj];
+      }
+    }
+  }
+  return self;
+}
+
+- (NSArray<NSDictionary *> *)entries {
+  @synchronized (self) {
+    return [_entries copy];
+  }
+}
+
+- (void)add:(NSDictionary *)payload {
+  NSString *app = [payload[@"app"] isKindOfClass:[NSString class]] ? payload[@"app"] : @"未知";
+  NSString *title = [payload[@"title"] isKindOfClass:[NSString class]] ? payload[@"title"] : @"";
+  NSString *text = [payload[@"text"] isKindOfClass:[NSString class]] ? payload[@"text"] : @"";
+  NSString *pkg = [payload[@"pkg"] isKindOfClass:[NSString class]] ? payload[@"pkg"] : @"";
+  NSNumber *time = [payload[@"time"] isKindOfClass:[NSNumber class]] ? payload[@"time"] : @0;
+  NSDictionary *entry = @{@"app": app, @"title": title, @"text": text, @"pkg": pkg, @"time": time};
+  @synchronized (self) {
+    [_entries insertObject:entry atIndex:0];
+    while (_entries.count > 300) [_entries removeLastObject];
+    [self saveLocked];
+  }
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [[NSNotificationCenter defaultCenter] postNotificationName:IDNotifyStateChanged object:nil];
+  });
+}
+
+- (void)clear {
+  @synchronized (self) {
+    [_entries removeAllObjects];
+    [self saveLocked];
+  }
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [[NSNotificationCenter defaultCenter] postNotificationName:IDNotifyStateChanged object:nil];
+  });
+}
+
+- (void)saveLocked {
+  NSData *data = [NSJSONSerialization dataWithJSONObject:_entries options:0 error:NULL];
+  if (data) [data writeToURL:_url atomically:YES];
+}
+
+@end
+
 #pragma mark - 通知
 
 @interface IDNotifier : NSObject <UNUserNotificationCenterDelegate>
@@ -246,6 +324,9 @@ static NSData *IDMakeSilentWAV(void) {
     [_seen addObject:fingerprint];
     while (_seen.count > 200) [_seen removeObjectAtIndex:0];
   }
+
+  // 历史记录与横幅分开：即使没弹出来，iOS 上也确实收到了，记下来方便排查。
+  [[IDHistoryStore shared] add:payload];
 
   UNMutableNotificationContent *content = [UNMutableNotificationContent new];
   content.title = title.length ? title : (app.length ? app : @"通知");
@@ -604,7 +685,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 
 - (void)viewDidLoad {
   [super viewDidLoad];
-  self.title = @"通知桥";
+  self.title = @"连接";
   self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 
   NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -830,6 +911,132 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 
 @end
 
+#pragma mark - 历史界面
+
+@interface IDHistoryCell : UITableViewCell
+@property (nonatomic, strong) UILabel *headLabel;
+@property (nonatomic, strong) UILabel *metaLabel;
+@property (nonatomic, strong) UILabel *bodyLabel;
+@end
+
+@implementation IDHistoryCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+  if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+    _headLabel = [UILabel new];
+    _headLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    _headLabel.numberOfLines = 1;
+    _metaLabel = [UILabel new];
+    _metaLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+    _metaLabel.textColor = UIColor.secondaryLabelColor;
+    _bodyLabel = [UILabel new];
+    _bodyLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    _bodyLabel.numberOfLines = 0;
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_headLabel, _metaLabel, _bodyLabel]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 4;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.contentView addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+      [stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:10],
+      [stack.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+      [stack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
+      [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+    ]];
+  }
+  return self;
+}
+
+@end
+
+@interface IDHistoryController : UITableViewController
+@end
+
+@implementation IDHistoryController {
+  NSDateFormatter *_fmt;
+}
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"历史消息";
+  _fmt = [NSDateFormatter new];
+  _fmt.dateFormat = @"MM-dd HH:mm:ss";
+  self.tableView.rowHeight = UITableViewAutomaticDimension;
+  self.tableView.estimatedRowHeight = 90;
+  [self.tableView registerClass:[IDHistoryCell class] forCellReuseIdentifier:@"cell"];
+
+  UILabel *empty = [UILabel new];
+  empty.text = @"还没有历史消息\n收到通知后会出现在这里";
+  empty.numberOfLines = 0;
+  empty.textAlignment = NSTextAlignmentCenter;
+  empty.textColor = UIColor.secondaryLabelColor;
+  self.tableView.backgroundView = empty;
+
+  self.navigationItem.rightBarButtonItem =
+      [[UIBarButtonItem alloc] initWithTitle:@"清空"
+                                       style:UIBarButtonItemStylePlain
+                                      target:self
+                                      action:@selector(confirmClear)];
+  [[NSNotificationCenter defaultCenter] addObserver:self
+                                           selector:@selector(reloadList)
+                                               name:IDNotifyStateChanged
+                                             object:nil];
+}
+
+- (void)dealloc {
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+  [super viewWillAppear:animated];
+  [self reloadList];
+}
+
+- (void)reloadList {
+  [self.tableView reloadData];
+  self.tableView.backgroundView.hidden = [IDHistoryStore shared].entries.count > 0;
+}
+
+- (void)confirmClear {
+  UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清空历史消息？"
+                                                                 message:@"清空后无法恢复"
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+  [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+  [alert addAction:[UIAlertAction actionWithTitle:@"清空"
+                                            style:UIAlertActionStyleDestructive
+                                          handler:^(UIAlertAction *action) {
+    [[IDHistoryStore shared] clear];
+  }]];
+  [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  return [IDHistoryStore shared].entries.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  IDHistoryCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cell" forIndexPath:indexPath];
+  NSArray<NSDictionary *> *entries = [IDHistoryStore shared].entries;
+  if (indexPath.row >= entries.count) return cell;
+  NSDictionary *entry = entries[indexPath.row];
+  NSString *app = entry[@"app"] ?: @"未知";
+  NSString *title = entry[@"title"] ?: @"";
+  NSString *text = entry[@"text"] ?: @"";
+  NSNumber *time = entry[@"time"];
+  NSDate *date = [time isKindOfClass:[NSNumber class]]
+      ? [NSDate dateWithTimeIntervalSince1970:time.doubleValue / 1000.0] : nil;
+  cell.headLabel.text = title.length ? title : app;
+  cell.metaLabel.text = date
+      ? [NSString stringWithFormat:@"%@ · %@", app, [_fmt stringFromDate:date]]
+      : app;
+  cell.bodyLabel.text = text;
+  return cell;
+}
+
+@end
+
 #pragma mark - 入口
 
 @interface NotifyLinkDelegate : UIResponder <UIApplicationDelegate>
@@ -858,7 +1065,17 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
   UINavigationController *nav =
       [[UINavigationController alloc] initWithRootViewController:[NotifyLinkController new]];
-  self.window.rootViewController = nav;
+  nav.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"连接"
+                                                  image:[UIImage systemImageNamed:@"link"]
+                                                    tag:0];
+  UINavigationController *historyNav =
+      [[UINavigationController alloc] initWithRootViewController:[IDHistoryController new]];
+  historyNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"历史"
+                                                        image:[UIImage systemImageNamed:@"clock.arrow.circlepath"]
+                                                          tag:1];
+  UITabBarController *tabs = [UITabBarController new];
+  tabs.viewControllers = @[nav, historyNav];
+  self.window.rootViewController = tabs;
   [self.window makeKeyAndVisible];
 }
 
