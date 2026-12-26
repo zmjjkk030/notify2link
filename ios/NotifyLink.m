@@ -149,6 +149,8 @@ static NSData *IDMakeSilentWAV(void) {
 @interface IDHistoryStore : NSObject
 + (instancetype)shared;
 - (NSArray<NSDictionary *> *)entries;
+/** 按来源 App 分组：每组 {key, app, pkg, count, entries}，组内消息按时间倒序，组间按最近消息倒序。 */
+- (NSArray<NSDictionary *> *)groups;
 - (void)add:(NSDictionary *)payload;
 - (void)clear;
 @end
@@ -188,6 +190,34 @@ static NSData *IDMakeSilentWAV(void) {
   }
 }
 
+- (NSArray<NSDictionary *> *)groups {
+  NSArray<NSDictionary *> *all = [self entries];
+  NSMutableArray<NSMutableDictionary *> *groups = [NSMutableArray array];
+  NSMutableDictionary<NSString *, NSMutableDictionary *> *map = [NSMutableDictionary dictionary];
+  for (NSDictionary *e in all) {
+    NSString *app = [e[@"app"] isKindOfClass:[NSString class]] && [e[@"app"] length] ? e[@"app"] : @"未知";
+    NSString *pkg = [e[@"pkg"] isKindOfClass:[NSString class]] ? e[@"pkg"] : @"";
+    NSString *key = [NSString stringWithFormat:@"%@|%@", pkg, app];
+    NSMutableDictionary *g = map[key];
+    if (!g) {
+      g = [NSMutableDictionary dictionary];
+      g[@"key"] = key;
+      g[@"app"] = app;
+      g[@"pkg"] = pkg;
+      g[@"entries"] = [NSMutableArray array];
+      map[key] = g;
+      [groups addObject:g];
+    }
+    NSMutableArray *list = g[@"entries"];
+    [list addObject:e];
+  }
+  for (NSMutableDictionary *g in groups) {
+    NSArray *list = g[@"entries"];
+    g[@"count"] = @(list.count);
+  }
+  return [groups copy];
+}
+
 - (void)add:(NSDictionary *)payload {
   NSString *app = [payload[@"app"] isKindOfClass:[NSString class]] ? payload[@"app"] : @"未知";
   NSString *title = [payload[@"title"] isKindOfClass:[NSString class]] ? payload[@"title"] : @"";
@@ -218,6 +248,83 @@ static NSData *IDMakeSilentWAV(void) {
 - (void)saveLocked {
   NSData *data = [NSJSONSerialization dataWithJSONObject:_entries options:0 error:NULL];
   if (data) [data writeToURL:_url atomically:YES];
+}
+
+@end
+
+#pragma mark - 应用图标缓存
+
+/** 来源 App 的图标：Android 端在 iOS 第一次要的时候给一次，存到 Documents/icons/<pkg>.png，之后一直复用。 */
+@interface IDIconStore : NSObject
++ (instancetype)shared;
+- (UIImage *)iconForPackage:(NSString *)pkg;
+- (BOOL)hasIconForPackage:(NSString *)pkg;
+- (void)setIconData:(NSData *)data forPackage:(NSString *)pkg;
+@end
+
+@implementation IDIconStore {
+  NSMutableDictionary<NSString *, UIImage *> *_icons;
+  NSURL *_dir;
+}
+
++ (instancetype)shared {
+  static IDIconStore *shared;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ shared = [self new]; });
+  return shared;
+}
+
+- (instancetype)init {
+  if ((self = [super init])) {
+    _icons = [NSMutableDictionary dictionary];
+    NSURL *docs = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
+                                                          inDomains:NSUserDomainMask] firstObject];
+    _dir = [docs URLByAppendingPathComponent:@"icons" isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:_dir
+                             withIntermediateDirectories:YES
+                                              attributes:nil
+                                                   error:NULL];
+  }
+  return self;
+}
+
+- (NSURL *)fileURLForPackage:(NSString *)pkg {
+  NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/\\:"];
+  NSString *safe = [[pkg componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
+  return [_dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.png", safe]];
+}
+
+- (UIImage *)iconForPackage:(NSString *)pkg {
+  if (pkg.length == 0) return nil;
+  @synchronized (self) {
+    UIImage *img = _icons[pkg];
+    if (img) return img;
+  }
+  NSData *data = [NSData dataWithContentsOfURL:[self fileURLForPackage:pkg]];
+  if (!data) return nil;
+  UIImage *img = [UIImage imageWithData:data];
+  if (!img) return nil;
+  @synchronized (self) {
+    _icons[pkg] = img;
+  }
+  return img;
+}
+
+- (BOOL)hasIconForPackage:(NSString *)pkg {
+  return [self iconForPackage:pkg] != nil;
+}
+
+- (void)setIconData:(NSData *)data forPackage:(NSString *)pkg {
+  if (pkg.length == 0 || data.length == 0) return;
+  UIImage *img = [UIImage imageWithData:data];
+  if (!img) return;
+  [data writeToURL:[self fileURLForPackage:pkg] atomically:YES];
+  @synchronized (self) {
+    _icons[pkg] = img;
+  }
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [[NSNotificationCenter defaultCenter] postNotificationName:IDNotifyStateChanged object:nil];
+  });
 }
 
 @end
@@ -401,6 +508,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   volatile BOOL _wanted;   // 用户希望保持连接（断开后要不要自动重连，看这个）
   volatile BOOL _open;     // 当前这条连接已经通了
   volatile NSUInteger _gen; // 连接代数：teardown 时 +1，让旧的线程/回调失效
+  NSMutableSet<NSString *> *_iconRequested; // 本次连接已经向 Android 要过图标的包名
 }
 
 - (instancetype)init {
@@ -411,6 +519,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
     _fd = -1;
     _ioQueue = dispatch_queue_create("notifylink.io", DISPATCH_QUEUE_SERIAL);
     _writeLock = [NSLock new];
+    _iconRequested = [NSMutableSet set];
   }
   return self;
 }
@@ -420,6 +529,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [self teardown];
   NSUInteger gen = _gen;
   [_buffer setData:[NSData data]];   // 清掉上一次断线残留的半截行
+  [_iconRequested removeAllObjects];
 
   NSString *host = _host.length ? _host : @"127.0.0.1";
   NSInteger port = _port > 0 ? _port : 8765;
@@ -525,6 +635,38 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [NSThread detachNewThreadSelector:@selector(readLoop:)
                            toTarget:self
                          withObject:@(gen)];
+
+  // 补要历史里缺图标的 App（只补缺的；已有图标不会重复传）。
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (self->_gen != gen || !self->_wanted) return;
+    [self requestIconsForHistory];
+  });
+}
+
+- (void)sendJSONLine:(NSDictionary *)obj {
+  NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
+  if (!data) return;
+  NSMutableData *line = [data mutableCopy];
+  [line appendBytes:"\n" length:1];
+  [self sendData:line];
+}
+
+/** 本地没有这个包的图标时才向 Android 要一次；本次连接要过就不再重复要。 */
+- (void)requestIconIfNeeded:(NSString *)pkg {
+  if (pkg.length == 0) return;
+  if ([[IDIconStore shared] hasIconForPackage:pkg]) return;
+  if ([_iconRequested containsObject:pkg]) return;
+  [_iconRequested addObject:pkg];
+  [self sendJSONLine:@{@"need_icon": pkg}];
+}
+
+- (void)requestIconsForHistory {
+  for (NSDictionary *g in [[IDHistoryStore shared] groups]) {
+    NSString *pkg = g[@"pkg"];
+    if ([pkg isKindOfClass:[NSString class]] && pkg.length) {
+      [self requestIconIfNeeded:pkg];
+    }
+  }
 }
 
 - (void)failWith:(NSString *)why gen:(NSUInteger)gen {
@@ -655,12 +797,23 @@ typedef NS_ENUM(NSInteger, IDClientState) {
       [[IDNotifier shared] noteControlLine:[NSString stringWithFormat:@"非JSON：%@", raw ?: @"?"]];
       continue;
     }
+    // 图标响应：{"pkg_icon":"com.foo","png":"<base64>"}，只存不弹。
+    NSString *iconPkg = json[@"pkg_icon"];
+    if ([iconPkg isKindOfClass:[NSString class]] && iconPkg.length) {
+      NSString *b64 = json[@"png"];
+      if ([b64 isKindOfClass:[NSString class]]) {
+        NSData *png = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+        if (png.length) [[IDIconStore shared] setIconData:png forPackage:iconPkg];
+      }
+      continue;
+    }
     // 控制行（hello / ping）没有 pkg，不能当通知发出去，否则会弹一堆空横幅。
     NSString *pkg = json[@"pkg"];
     if (![pkg isKindOfClass:[NSString class]] || pkg.length == 0) {
       [[IDNotifier shared] noteControlLine:raw ?: @"?"];
       continue;
     }
+    [self requestIconIfNeeded:pkg];
     [[IDNotifier shared] post:json];
   }
   if (start > 0) [_buffer replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
@@ -951,11 +1104,82 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 
 @end
 
+@interface IDGroupCell : UITableViewCell
+@property (nonatomic, strong) UILabel *iconLabel;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *countLabel;
+@property (nonatomic, strong) UIImageView *chevron;
+@end
+
+@implementation IDGroupCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+  if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
+    _iconLabel = [UILabel new];
+    _iconLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightSemibold];
+    _iconLabel.textColor = UIColor.whiteColor;
+    _iconLabel.textAlignment = NSTextAlignmentCenter;
+    _iconLabel.layer.cornerRadius = 9;
+    _iconLabel.layer.masksToBounds = YES;
+    _iconLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _iconView = [[UIImageView alloc] init];
+    _iconView.contentMode = UIViewContentModeScaleAspectFill;
+    _iconView.layer.cornerRadius = 9;
+    _iconView.layer.masksToBounds = YES;
+    _iconView.translatesAutoresizingMaskIntoConstraints = NO;
+    _nameLabel = [UILabel new];
+    _nameLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    _nameLabel.numberOfLines = 1;
+    _nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _countLabel = [UILabel new];
+    _countLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    _countLabel.textColor = UIColor.secondaryLabelColor;
+    _countLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _chevron = [[UIImageView alloc] init];
+    _chevron.tintColor = UIColor.secondaryLabelColor;
+    _chevron.contentMode = UIViewContentModeCenter;
+    _chevron.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [self.contentView addSubview:_iconLabel];
+    [self.contentView addSubview:_iconView];
+    [self.contentView addSubview:_nameLabel];
+    [self.contentView addSubview:_countLabel];
+    [self.contentView addSubview:_chevron];
+    [NSLayoutConstraint activateConstraints:@[
+      [_iconLabel.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16],
+      [_iconLabel.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+      [_iconLabel.widthAnchor constraintEqualToConstant:38],
+      [_iconLabel.heightAnchor constraintEqualToConstant:38],
+      [_iconView.leadingAnchor constraintEqualToAnchor:_iconLabel.leadingAnchor],
+      [_iconView.topAnchor constraintEqualToAnchor:_iconLabel.topAnchor],
+      [_iconView.widthAnchor constraintEqualToAnchor:_iconLabel.widthAnchor],
+      [_iconView.heightAnchor constraintEqualToAnchor:_iconLabel.heightAnchor],
+      [_nameLabel.leadingAnchor constraintEqualToAnchor:_iconLabel.trailingAnchor constant:12],
+      [_nameLabel.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:10],
+      [_nameLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_chevron.leadingAnchor constant:-8],
+      [_countLabel.leadingAnchor constraintEqualToAnchor:_nameLabel.leadingAnchor],
+      [_countLabel.topAnchor constraintEqualToAnchor:_nameLabel.bottomAnchor constant:2],
+      [_countLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_chevron.leadingAnchor constant:-8],
+      [_countLabel.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-10],
+      [_chevron.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16],
+      [_chevron.centerYAnchor constraintEqualToAnchor:self.contentView.centerYAnchor],
+      [_chevron.widthAnchor constraintEqualToConstant:20],
+      [_chevron.heightAnchor constraintEqualToConstant:20],
+    ]];
+  }
+  return self;
+}
+
+@end
+
 @interface IDHistoryController : UITableViewController
 @end
 
 @implementation IDHistoryController {
   NSDateFormatter *_fmt;
+  NSArray<NSDictionary *> *_groups;
+  NSMutableSet<NSString *> *_expanded;
 }
 
 - (void)viewDidLoad {
@@ -963,9 +1187,12 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   self.title = @"历史消息";
   _fmt = [NSDateFormatter new];
   _fmt.dateFormat = @"MM-dd HH:mm:ss";
+  _groups = @[];
+  _expanded = [NSMutableSet set];
   self.tableView.rowHeight = UITableViewAutomaticDimension;
   self.tableView.estimatedRowHeight = 90;
   [self.tableView registerClass:[IDHistoryCell class] forCellReuseIdentifier:@"cell"];
+  [self.tableView registerClass:[IDGroupCell class] forCellReuseIdentifier:@"group"];
 
   UILabel *empty = [UILabel new];
   empty.text = @"还没有历史消息\n收到通知后会出现在这里";
@@ -995,8 +1222,98 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 }
 
 - (void)reloadList {
+  _groups = [[IDHistoryStore shared] groups];
   [self.tableView reloadData];
-  self.tableView.backgroundView.hidden = [IDHistoryStore shared].entries.count > 0;
+  self.tableView.backgroundView.hidden = _groups.count > 0;
+}
+
+- (BOOL)isExpanded:(NSDictionary *)group {
+  return [_expanded containsObject:group[@"key"]];
+}
+
+/** 把表格行号映射回「分组行」或「分组里的某条消息」。 */
+- (void)locateRow:(NSInteger)row group:(NSDictionary **)outGroup entry:(NSDictionary **)outEntry {
+  if (outGroup) *outGroup = nil;
+  if (outEntry) *outEntry = nil;
+  for (NSDictionary *g in _groups) {
+    if (row == 0) {
+      if (outGroup) *outGroup = g;
+      return;
+    }
+    row -= 1;
+    if ([self isExpanded:g]) {
+      NSArray<NSDictionary *> *list = g[@"entries"];
+      if (row < (NSInteger)list.count) {
+        if (outGroup) *outGroup = g;
+        if (outEntry) *outEntry = list[row];
+        return;
+      }
+      row -= (NSInteger)list.count;
+    }
+  }
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+  NSInteger n = 0;
+  for (NSDictionary *g in _groups) {
+    n += 1;
+    if ([self isExpanded:g]) n += (NSInteger)[g[@"entries"] count];
+  }
+  return n;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+  NSDictionary *g = nil;
+  NSDictionary *e = nil;
+  [self locateRow:indexPath.row group:&g entry:&e];
+  if (e) {
+    IDHistoryCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cell" forIndexPath:indexPath];
+    NSString *app = e[@"app"] ?: @"未知";
+    NSString *title = e[@"title"] ?: @"";
+    NSString *text = e[@"text"] ?: @"";
+    NSNumber *time = e[@"time"];
+    NSDate *date = [time isKindOfClass:[NSNumber class]]
+        ? [NSDate dateWithTimeIntervalSince1970:time.doubleValue / 1000.0] : nil;
+    cell.headLabel.text = title.length ? title : app;
+    cell.metaLabel.text = date ? [_fmt stringFromDate:date] : @"";
+    cell.bodyLabel.text = text;
+    return cell;
+  }
+
+  IDGroupCell *cell = [tableView dequeueReusableCellWithIdentifier:@"group" forIndexPath:indexPath];
+  NSString *app = g[@"app"] ?: @"未知";
+  cell.nameLabel.text = app;
+  cell.countLabel.text = [NSString stringWithFormat:@"%@ 条通知", g[@"count"] ?: @0];
+  cell.iconLabel.text = app.length
+      ? [app substringWithRange:[app rangeOfComposedCharacterSequenceAtIndex:0]] : @"?";
+  cell.iconLabel.backgroundColor = [self colorForApp:app];
+  UIImage *icon = [[IDIconStore shared] iconForPackage:g[@"pkg"]];
+  cell.iconView.image = icon;
+  cell.iconView.hidden = (icon == nil);
+  cell.iconLabel.hidden = (icon != nil);
+  cell.chevron.image = [UIImage systemImageNamed:
+      [self isExpanded:g] ? @"chevron.up" : @"chevron.down"];
+  return cell;
+}
+
+- (UIColor *)colorForApp:(NSString *)app {
+  NSUInteger h = 0;   // 自己算一个稳定的 hash，NSString.hash 每次启动可能不一样
+  for (NSUInteger i = 0; i < app.length; i++) {
+    h = h * 31 + [app characterAtIndex:i];
+  }
+  return [UIColor colorWithHue:(h % 360) / 360.0 saturation:0.55 brightness:0.72 alpha:1.0];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+  [tableView deselectRowAtIndexPath:indexPath animated:YES];
+  NSDictionary *g = nil;
+  NSDictionary *e = nil;
+  [self locateRow:indexPath.row group:&g entry:&e];
+  if (!g || e) return;    // 只有分组行可展开/收起
+  NSString *key = g[@"key"];
+  if ([_expanded containsObject:key]) [_expanded removeObject:key];
+  else [_expanded addObject:key];
+  [self.tableView reloadData];
 }
 
 - (void)confirmClear {
@@ -1007,32 +1324,10 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [alert addAction:[UIAlertAction actionWithTitle:@"清空"
                                             style:UIAlertActionStyleDestructive
                                           handler:^(UIAlertAction *action) {
+    self->_expanded = [NSMutableSet set];
     [[IDHistoryStore shared] clear];
   }]];
   [self presentViewController:alert animated:YES completion:nil];
-}
-
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-  return [IDHistoryStore shared].entries.count;
-}
-
-- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-  IDHistoryCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cell" forIndexPath:indexPath];
-  NSArray<NSDictionary *> *entries = [IDHistoryStore shared].entries;
-  if (indexPath.row >= entries.count) return cell;
-  NSDictionary *entry = entries[indexPath.row];
-  NSString *app = entry[@"app"] ?: @"未知";
-  NSString *title = entry[@"title"] ?: @"";
-  NSString *text = entry[@"text"] ?: @"";
-  NSNumber *time = entry[@"time"];
-  NSDate *date = [time isKindOfClass:[NSNumber class]]
-      ? [NSDate dateWithTimeIntervalSince1970:time.doubleValue / 1000.0] : nil;
-  cell.headLabel.text = title.length ? title : app;
-  cell.metaLabel.text = date
-      ? [NSString stringWithFormat:@"%@ · %@", app, [_fmt stringFromDate:date]]
-      : app;
-  cell.bodyLabel.text = text;
-  return cell;
 }
 
 @end

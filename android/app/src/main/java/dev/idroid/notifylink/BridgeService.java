@@ -7,12 +7,20 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.IBinder;
+import android.util.Base64;
 import android.util.Log;
 
+import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -26,7 +34,9 @@ import java.util.Date;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 
 import org.json.JSONObject;
@@ -60,6 +70,37 @@ public final class BridgeService extends Service {
     private final Set<Client> clients = new CopyOnWriteArraySet<>();
     private volatile boolean running;
     private volatile ServerSocket server;
+
+    /** 包名 -> 图标 PNG 的 base64；空串表示取不到，避免反复尝试。 */
+    private static final Map<String, String> ICON_CACHE = new ConcurrentHashMap<>();
+
+    /** 把 App 图标缩成 96x96 PNG 转 base64，只在 iOS 明确索要时调用。 */
+    private String iconBase64(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return null;
+        String cached = ICON_CACHE.get(pkg);
+        if (cached != null) return cached.isEmpty() ? null : cached;
+
+        String result = "";
+        try {
+            Drawable d = getPackageManager().getApplicationIcon(pkg);
+            Bitmap bmp;
+            if (d instanceof BitmapDrawable && ((BitmapDrawable) d).getBitmap() != null) {
+                bmp = Bitmap.createScaledBitmap(((BitmapDrawable) d).getBitmap(), 96, 96, true);
+            } else {
+                bmp = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bmp);
+                d.setBounds(0, 0, 96, 96);
+                d.draw(canvas);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, out);
+            result = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+        } catch (Exception e) {
+            result = "";
+        }
+        ICON_CACHE.put(pkg, result);
+        return result.isEmpty() ? null : result;
+    }
 
     static boolean isRunning() {
         BridgeService s = instance;
@@ -189,6 +230,9 @@ public final class BridgeService extends Service {
             Thread thread = new Thread(client, "bridge-client");
             thread.setDaemon(true);
             thread.start();
+            Thread reader = new Thread(client::readClient, "bridge-client-read");
+            reader.setDaemon(true);
+            reader.start();
             client.offer("{\"hello\":1,\"replay\":" + REPLAY + "}");
             for (String line : snapshot()) client.offer(line);
         }
@@ -238,6 +282,33 @@ public final class BridgeService extends Service {
                 }
             } catch (Exception ignored) {
                 // 客户端断开是常态
+            } finally {
+                close();
+            }
+        }
+
+        /** 读 iOS 发来的请求：目前只有 {"need_icon":"包名"}，回一条 {"pkg_icon":"包名","png":"..."}。 */
+        void readClient() {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                    socket.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = in.readLine()) != null) {
+                    try {
+                        JSONObject o = new JSONObject(line);
+                        String pkg = o.optString("need_icon", "");
+                        if (!pkg.isEmpty()) {
+                            String png = iconBase64(pkg);
+                            if (png != null) {
+                                JSONObject r = new JSONObject();
+                                r.put("pkg_icon", pkg);
+                                r.put("png", png);
+                                offer(r.toString());
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            } catch (Exception ignored) {
             } finally {
                 close();
             }

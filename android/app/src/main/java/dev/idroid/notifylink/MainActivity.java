@@ -34,7 +34,7 @@ public final class MainActivity extends Activity {
 
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
     private LinearLayout root, hero;
-    private TextView heroTitle, heroSub, accessRow, batteryRow, noticeRow, recent;
+    private TextView heroTitle, heroSub, accessRow, batteryRow, noticeRow, filterRow, recent;
     private Button toggle;
     private volatile boolean blasting;
 
@@ -74,6 +74,7 @@ public final class MainActivity extends Activity {
         batteryRow = row(v -> openBattery());
         noticeRow = row(v -> open(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())));
+        filterRow = row(v -> startActivity(new Intent(this, AppFilterActivity.class)));
 
         recent = label(root, 14, DIM);
         recent.setPadding(0, dp(20), 0, dp(8));
@@ -116,6 +117,10 @@ public final class MainActivity extends Activity {
         check(accessRow, "通知使用权", access);
         check(batteryRow, "电池优化白名单", pm.isIgnoringBatteryOptimizations(getPackageName()));
         check(noticeRow, "常驻通知权限", nm.areNotificationsEnabled());
+        int allowed = AppFilter.enabledCount(this);
+        filterRow.setText(allowed < 0 ? "转发哪些应用：全部（点按选择）"
+                                     : "转发哪些应用：" + allowed + " 个（点按选择）");
+        filterRow.setTextColor(Color.WHITE);
 
         String last = BridgeService.lastPublished();
         recent.setText(last == null ? "还没有发送过通知"

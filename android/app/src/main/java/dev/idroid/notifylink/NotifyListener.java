@@ -74,6 +74,7 @@ public final class NotifyListener extends NotificationListenerService {
 
         String pkg = sbn.getPackageName();
         if (pkg == null || pkg.equals(getPackageName())) return;
+        if (!AppFilter.isAllowed(this, pkg)) return;   // 用户在「选择要转发的应用」里没勾这个包
 
         String fingerprint = n.when + "\n" + title + "\n" + body;
         if (fingerprint.equals(sent.put(sbn.getKey(), fingerprint))) return;

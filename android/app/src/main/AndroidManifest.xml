@@ -33,6 +33,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".AppFilterActivity"
+            android:exported="false"
+            android:label="选择要转发的应用" />
+
         <!-- 通知使用权：必须声明这个 action + BIND 权限，系统才会把它列进「通知使用权」清单 -->
         <service
             android:name=".NotifyListener"
