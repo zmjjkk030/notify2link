@@ -128,6 +128,8 @@ public final class MainActivity extends Activity {
         sb.append("通知监听：").append(NotifyListener.isConnected() ? "已连接" : "未连接").append('\n');
         sb.append("iOS 客户端：").append(BridgeService.clientCount()).append(" 个\n");
         sb.append("iOS 端地址：127.0.0.1:").append(BridgeService.PORT);
+        String last = BridgeService.lastPublished();
+        sb.append('\n').append("最近发送：").append(last == null ? "（还没抓到任何通知）" : last);
         String error = BridgeService.lastError();
         if (error != null) sb.append('\n').append("错误：").append(error);
         return sb.toString();

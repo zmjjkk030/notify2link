@@ -88,6 +88,13 @@ public final class BridgeService extends Service {
         }
     }
 
+    /** 最近一条交给 socket 的内容，界面直接显示，用来确认「监听器到底有没有抓到通知」。 */
+    static String lastPublished() {
+        return lastPublished;
+    }
+
+    private static volatile String lastPublished;
+
     /** 绑定失败之类的错误，给界面显示用。 */
     static String lastError() {
         return lastError;
@@ -95,6 +102,7 @@ public final class BridgeService extends Service {
 
     /** 通知监听器把一行 JSON 交过来；服务没起来也先记着，起来后补发。 */
     static void publish(String line) {
+        lastPublished = line.length() > 80 ? line.substring(0, 80) + "…" : line;
         synchronized (RECENT) {
             while (RECENT.size() >= REPLAY) RECENT.removeFirst();
             RECENT.addLast(line);

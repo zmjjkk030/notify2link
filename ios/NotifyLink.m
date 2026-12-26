@@ -13,6 +13,16 @@
 #import <UserNotifications/UserNotifications.h>
 #import <AVFoundation/AVFoundation.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/select.h>
+#include <sys/time.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
 
 static NSString *const kHostKey = @"host";
 static NSString *const kPortKey = @"port";
@@ -98,6 +108,7 @@ static NSData *IDMakeSilentWAV(void) {
 + (instancetype)shared;
 - (void)requestAuthorizationIfNeeded;
 - (void)post:(NSDictionary *)payload;
+- (void)noteControlLine:(NSString *)line;
 - (NSString *)diagSummary;
 @end
 
@@ -106,7 +117,9 @@ static NSData *IDMakeSilentWAV(void) {
   NSInteger _receivedCount;
   NSInteger _deliveredCount;
   NSInteger _failedCount;
+  NSInteger _controlCount;
   NSString *_lastReceived;
+  NSString *_lastControl;
   NSString *_lastError;
 }
 
@@ -144,7 +157,23 @@ static NSData *IDMakeSilentWAV(void) {
   }
   [s appendFormat:@"\n投递成功 %ld，失败 %ld", (long)_deliveredCount, (long)_failedCount];
   if (_failedCount > 0 && _lastError.length) [s appendFormat:@"（%@）", _lastError];
+  // 控制行（hello/ping）说明 socket 上确实有数据在流动，用来区分「没连上」和「连上了但没通知」。
+  [s appendFormat:@"\n控制行 %ld 条", (long)_controlCount];
+  if (_lastControl.length) {
+    NSString *last = _lastControl.length > 40
+        ? [[_lastControl substringToIndex:40] stringByAppendingString:@"…"]
+        : _lastControl;
+    [s appendFormat:@"（最近：%@）", last];
+  }
   return s;
+}
+
+- (void)noteControlLine:(NSString *)line {
+  _controlCount++;
+  _lastControl = [line copy];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [[NSNotificationCenter defaultCenter] postNotificationName:IDNotifyStateChanged object:nil];
+  });
 }
 
 - (void)post:(NSDictionary *)payload {
@@ -230,7 +259,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 - (void)client:(IDClient *)client state:(IDClientState)state detail:(NSString *)detail;
 @end
 
-@interface IDClient : NSObject <NSStreamDelegate>
+@interface IDClient : NSObject
 @property (nonatomic, weak) id<IDClientDelegate> delegate;
 @property (nonatomic, copy) NSString *host;
 @property (nonatomic, assign) NSInteger port;
@@ -238,13 +267,17 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 - (void)disconnect;
 @end
 
+// 用裸 BSD socket，不用 CFStream：
+// iDroid 里 CFStream 的 OpenCompleted 有时根本不来，界面就永远停在「连接中」，
+// 而 connect(2) 的返回值和 errno 是确定的，失败原因能直接显示出来。
 @implementation IDClient {
-  CFReadStreamRef _read;
-  CFWriteStreamRef _write;
+  int _fd;
   NSMutableData *_buffer;
-  BOOL _wanted;   // 用户希望保持连接（断开后要不要自动重连，看这个）
-  BOOL _open;     // 当前这条连接已经通了
-  NSUInteger _gen; // 连接代数：teardown 时 +1，让旧的 6 秒超时回调失效
+  dispatch_queue_t _ioQueue;
+  NSLock *_writeLock;
+  volatile BOOL _wanted;   // 用户希望保持连接（断开后要不要自动重连，看这个）
+  volatile BOOL _open;     // 当前这条连接已经通了
+  volatile NSUInteger _gen; // 连接代数：teardown 时 +1，让旧的线程/回调失效
 }
 
 - (instancetype)init {
@@ -252,6 +285,9 @@ typedef NS_ENUM(NSInteger, IDClientState) {
     _buffer = [NSMutableData data];
     _host = @"127.0.0.1";
     _port = 8765;
+    _fd = -1;
+    _ioQueue = dispatch_queue_create("notifylink.io", DISPATCH_QUEUE_SERIAL);
+    _writeLock = [NSLock new];
   }
   return self;
 }
@@ -262,41 +298,181 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   NSUInteger gen = _gen;
   [_buffer setData:[NSData data]];   // 清掉上一次断线残留的半截行
 
-  CFStringRef host = (__bridge CFStringRef)_host;
-  // 这个函数返回 void，不能拿返回值判断成败；看两个流指针有没有被创建出来。
-  CFStreamCreatePairWithSocketToHost(kCFAllocatorDefault, host,
-                                     (UInt32)_port, &_read, &_write);
-  if (!_read || !_write) {
-    if (_read) { CFRelease(_read); _read = NULL; }
-    if (_write) { CFRelease(_write); _write = NULL; }
-    [self report:IDClientStateDisconnected detail:@"创建连接失败，3 秒后重试"];
-    [self retry];
-    return;
-  }
-  [(__bridge NSInputStream *)_read setDelegate:self];
-  [(__bridge NSOutputStream *)_write setDelegate:self];
-  [(__bridge NSInputStream *)_read scheduleInRunLoop:[NSRunLoop mainRunLoop]
-                                             forMode:NSRunLoopCommonModes];
-  [(__bridge NSOutputStream *)_write scheduleInRunLoop:[NSRunLoop mainRunLoop]
-                                               forMode:NSRunLoopCommonModes];
-  [(__bridge NSInputStream *)_read open];
-  [(__bridge NSOutputStream *)_write open];
+  NSString *host = _host.length ? _host : @"127.0.0.1";
+  NSInteger port = _port > 0 ? _port : 8765;
   [self report:IDClientStateConnecting
-        detail:[NSString stringWithFormat:@"连接中… %@:%ld", _host, (long)_port]];
+        detail:[NSString stringWithFormat:@"连接中… %@:%ld", host, (long)port]];
 
-  // 没有超时的话，宿主那个服务没起时这里会永远停在「连接 …」。
   __weak IDClient *weakSelf = self;
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
-                 dispatch_get_main_queue(), ^{
-    IDClient *me = weakSelf;
-    // 只认自己这一次连接的定时器：重连/断线后旧定时器必须失效，否则状态会被
-    // 「连接超时」反复覆盖，还会把正在建立的新连接拆掉。
-    if (!me || me->_gen != gen || me->_open || !me->_wanted) return;
-    [me report:IDClientStateDisconnected detail:@"连接超时，3 秒后重试"];
-    [me teardown];
-    [me retry];
+  dispatch_async(_ioQueue, ^{
+    [weakSelf openHost:host port:port gen:gen];
   });
 }
+
+// 在后台队列里做一次非阻塞 connect（5 秒超时），成功后再起读线程。
+- (void)openHost:(NSString *)host port:(NSInteger)port gen:(NSUInteger)gen {
+  struct addrinfo hints;
+  struct addrinfo *res = NULL;
+  memset(&hints, 0, sizeof hints);
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  char portStr[16];
+  snprintf(portStr, sizeof portStr, "%ld", (long)port);
+
+  int gai = getaddrinfo(host.UTF8String, portStr, &hints, &res);
+  if (gai != 0 || res == NULL) {
+    [self failWith:[NSString stringWithFormat:@"解析地址失败：%s", gai_strerror(gai)] gen:gen];
+    return;
+  }
+
+  int fd = -1;
+  int lastErr = 0;
+  for (struct addrinfo *ai = res; ai != NULL && fd < 0; ai = ai->ai_next) {
+    int s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (s < 0) { lastErr = errno; continue; }
+
+    int flags = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, flags | O_NONBLOCK);
+
+    int r = connect(s, ai->ai_addr, ai->ai_addrlen);
+    if (r == 0) {
+      fcntl(s, F_SETFL, flags);
+      fd = s;
+      break;
+    }
+    if (errno == EINPROGRESS) {
+      fd_set wfds;
+      FD_ZERO(&wfds);
+      FD_SET(s, &wfds);
+      struct timeval tv;
+      tv.tv_sec = 5;
+      tv.tv_usec = 0;
+      r = select(s + 1, NULL, &wfds, NULL, &tv);
+      if (r > 0) {
+        int soErr = 0;
+        socklen_t len = sizeof soErr;
+        getsockopt(s, SOL_SOCKET, SO_ERROR, &soErr, &len);
+        if (soErr == 0) {
+          fcntl(s, F_SETFL, flags);
+          fd = s;
+          break;
+        }
+        lastErr = soErr;
+      } else if (r == 0) {
+        lastErr = ETIMEDOUT;
+      } else {
+        lastErr = errno;
+      }
+    } else {
+      lastErr = errno;
+    }
+    close(s);
+  }
+  freeaddrinfo(res);
+
+  if (fd < 0) {
+    if (lastErr == 0) lastErr = ECONNREFUSED;
+    [self failWith:[NSString stringWithFormat:@"连接失败：%s（errno %d）",
+                    strerror(lastErr), lastErr]
+              gen:gen];
+    return;
+  }
+
+  if (_gen != gen || !_wanted) {   // 等连接期间用户点了断开
+    close(fd);
+    return;
+  }
+
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  // 0.5 秒读超时：让读线程周期性检查是否该退出，不会卡死在对端不动上。
+  struct timeval rcv;
+  rcv.tv_sec = 0;
+  rcv.tv_usec = 500000;
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof rcv);
+
+  _fd = fd;
+  _open = YES;
+  [self report:IDClientStateConnected detail:@"已连接，等待通知"];
+
+  NSData *hello = [@"{\"hello\":1,\"client\":\"NotifyLink/1.0\"}\n"
+                      dataUsingEncoding:NSUTF8StringEncoding];
+  [self sendData:hello];
+
+  [NSThread detachNewThreadSelector:@selector(readLoop:)
+                           toTarget:self
+                         withObject:@(gen)];
+}
+
+- (void)failWith:(NSString *)why gen:(NSUInteger)gen {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (self->_gen != gen || !self->_wanted) return;
+    [self report:IDClientStateDisconnected
+          detail:[NSString stringWithFormat:@"%@，3 秒后重试", why]];
+    [self teardown];
+    [self retry];
+  });
+}
+
+- (void)sendData:(NSData *)data {
+  if (data.length == 0) return;
+  [_writeLock lock];
+  int fd = _fd;
+  const uint8_t *p = data.bytes;
+  size_t left = data.length;
+  BOOL ok = (fd >= 0);
+  while (ok && left > 0) {
+    ssize_t n = send(fd, p, left, 0);
+    if (n > 0) {
+      p += n;
+      left -= (size_t)n;
+      continue;
+    }
+    if (n < 0 && errno == EINTR) continue;
+    ok = NO;
+  }
+  [_writeLock unlock];
+}
+
+// 读线程：源源不断把 socket 上的字节搬到主线程，按行解析。
+- (void)readLoop:(NSNumber *)genNum {
+  @autoreleasepool {
+    NSUInteger gen = genNum.unsignedIntegerValue;
+    NSString *reason = @"连接已关闭";
+    uint8_t chunk[4096];
+
+    while (_gen == gen && _wanted) {
+      int fd = _fd;
+      if (fd < 0) { reason = @"连接已关闭"; break; }
+
+      ssize_t n = recv(fd, chunk, sizeof chunk, 0);
+      if (n > 0) {
+        NSData *data = [NSData dataWithBytes:chunk length:(NSUInteger)n];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (self->_gen != gen) return;
+          [self->_buffer appendData:data];
+          [self drainLines];
+        });
+        continue;
+      }
+      if (n == 0) { reason = @"对端关闭了连接"; break; }
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) continue;   // 读超时，回到循环顶部查代数
+      reason = [NSString stringWithFormat:@"%s（errno %d）", strerror(errno), errno];
+      break;
+    }
+
+    if (_gen != gen || !_wanted) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self->_gen != gen || !self->_wanted) return;
+      [self report:IDClientStateDisconnected
+            detail:[NSString stringWithFormat:@"断开（%@），3 秒后重连", reason]];
+      [self teardown];
+      [self retry];
+    });
+  }
+}
+
 
 // 用户主动断开：不再自动重连。
 - (void)disconnect {
@@ -308,23 +484,22 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 - (void)teardown {
   _gen++;
   _open = NO;
-  if (_read) {
-    NSInputStream *in = (__bridge NSInputStream *)_read;
-    in.delegate = nil;
-    [in close];
-    CFRelease(_read);
-    _read = NULL;
-  }
-  if (_write) {
-    NSOutputStream *out = (__bridge NSOutputStream *)_write;
-    out.delegate = nil;
-    [out close];
-    CFRelease(_write);
-    _write = NULL;
+  [_writeLock lock];
+  int fd = _fd;
+  _fd = -1;
+  [_writeLock unlock];
+  if (fd >= 0) {
+    shutdown(fd, SHUT_RDWR);   // 让阻塞中的 recv 立刻返回
+    close(fd);
   }
 }
 
 - (void)report:(IDClientState)state detail:(NSString *)detail {
+  // 在主线程上就直接调用，保证「连接中 → 已连接」的顺序不会被异步队列打乱。
+  if ([NSThread isMainThread]) {
+    [self.delegate client:self state:state detail:detail];
+    return;
+  }
   dispatch_async(dispatch_get_main_queue(), ^{
     [self.delegate client:self state:state detail:detail];
   });
@@ -342,52 +517,6 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   });
 }
 
-- (void)stream:(NSStream *)stream handleEvent:(NSStreamEvent)event {
-  // 已拆掉的旧流还可能把事件送过来，一律忽略，免得触发重复的重连。
-  if (stream != (__bridge NSStream *)_read && stream != (__bridge NSStream *)_write) return;
-
-  switch (event) {
-    case NSStreamEventOpenCompleted: {
-      if (stream == (__bridge NSStream *)_write) {
-        _open = YES;
-        [self report:IDClientStateConnected detail:@"已连接"];
-        NSData *hello = [@"{\"hello\":1,\"client\":\"NotifyLink/1.0\"}\n"
-                            dataUsingEncoding:NSUTF8StringEncoding];
-        [(__bridge NSOutputStream *)_write write:hello.bytes maxLength:hello.length];
-      }
-      break;
-    }
-    case NSStreamEventHasBytesAvailable: {
-      uint8_t chunk[4096];
-      NSInteger n = [(__bridge NSInputStream *)_read read:chunk maxLength:sizeof chunk];
-      if (n <= 0) break;
-      [_buffer appendBytes:chunk length:(NSUInteger)n];
-      [self drainLines];
-      break;
-    }
-    case NSStreamEventErrorOccurred: {
-      if (!_read && !_write) break;    // 已经拆过了，别重复排重连
-      if (!_wanted) break;
-      NSString *why = stream.streamError.localizedDescription ?: @"未知错误";
-      [self report:IDClientStateDisconnected
-            detail:[NSString stringWithFormat:@"断开（%@），3 秒后重连", why]];
-      [self teardown];
-      [self retry];
-      break;
-    }
-    case NSStreamEventEndEncountered: {
-      if (!_read && !_write) break;
-      if (!_wanted) break;
-      [self report:IDClientStateDisconnected detail:@"断开，3 秒后重连"];
-      [self teardown];
-      [self retry];
-      break;
-    }
-    default:
-      break;
-  }
-}
-
 - (void)drainLines {
   const uint8_t *bytes = _buffer.bytes;
   NSUInteger length = _buffer.length, start = 0;
@@ -396,11 +525,19 @@ typedef NS_ENUM(NSInteger, IDClientState) {
     NSData *line = [_buffer subdataWithRange:NSMakeRange(start, i - start)];
     start = i + 1;
     if (line.length == 0) continue;
+    NSString *raw = [[NSString alloc] initWithData:line encoding:NSUTF8StringEncoding];
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:line options:0 error:NULL];
-    if (![json isKindOfClass:[NSDictionary class]]) continue;
+    if (![json isKindOfClass:[NSDictionary class]]) {
+      // 不是 JSON：先把原文记进诊断，方便看出是不是编码/分帧出了问题。
+      [[IDNotifier shared] noteControlLine:[NSString stringWithFormat:@"非JSON：%@", raw ?: @"?"]];
+      continue;
+    }
     // 控制行（hello / ping）没有 pkg，不能当通知发出去，否则会弹一堆空横幅。
     NSString *pkg = json[@"pkg"];
-    if (![pkg isKindOfClass:[NSString class]] || pkg.length == 0) continue;
+    if (![pkg isKindOfClass:[NSString class]] || pkg.length == 0) {
+      [[IDNotifier shared] noteControlLine:raw ?: @"?"];
+      continue;
+    }
     [[IDNotifier shared] post:json];
   }
   if (start > 0) [_buffer replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
