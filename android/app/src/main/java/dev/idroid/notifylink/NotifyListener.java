@@ -46,11 +46,13 @@ public final class NotifyListener extends NotificationListenerService {
     @Override public void onListenerConnected() {
         connected = true;
         Log.i(TAG, "notification listener connected");
+        AppLog.add(this, "通知监听已连接");
     }
 
     @Override public void onListenerDisconnected() {
         connected = false;
         Log.i(TAG, "notification listener disconnected");
+        AppLog.add(this, "通知监听已断开，请求系统重新绑定");
         // 被系统踢掉后请求重建；没有授权时这个请求会失败，无副作用。
         requestRebind(new ComponentName(this, NotifyListener.class));
     }
@@ -80,14 +82,18 @@ public final class NotifyListener extends NotificationListenerService {
         if (fingerprint.equals(sent.put(sbn.getKey(), fingerprint))) return;
 
         try {
+            String appName = label(pkg);
             JSONObject o = new JSONObject();
             o.put("id", sbn.getKey() != null ? sbn.getKey() : pkg + "|" + sbn.getId());
             o.put("pkg", pkg);
-            o.put("app", label(pkg));
+            o.put("app", appName);
             o.put("title", title);
             o.put("text", body);
             o.put("time", sbn.getPostTime());
             BridgeService.publish(o.toString());
+            String what = title.isEmpty() ? body : title;
+            if (what.length() > 40) what = what.substring(0, 40) + "…";
+            AppLog.add(this, "转发通知 [" + appName + "] " + what);
         } catch (Exception e) {
             Log.w(TAG, "cannot encode notification", e);
         }

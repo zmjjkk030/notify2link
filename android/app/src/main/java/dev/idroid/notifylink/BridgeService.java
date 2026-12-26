@@ -180,10 +180,12 @@ public final class BridgeService extends Service {
             accept.setDaemon(true);
             accept.start();
             Log.i(TAG, "listening on 127.0.0.1:" + PORT);
+            AppLog.add(this, "桥接服务启动，监听 127.0.0.1:" + PORT);
         } catch (IOException e) {
             lastError = "绑定 127.0.0.1:" + PORT + " 失败（端口被占用？）：" + e.getMessage();
             running = false;
             Log.w(TAG, "cannot bind 127.0.0.1:" + PORT, e);
+            AppLog.add(this, lastError);
             stopSelf();
         }
     }
@@ -197,6 +199,7 @@ public final class BridgeService extends Service {
     }
 
     @Override public void onDestroy() {
+        if (running) AppLog.add(this, "桥接服务停止");
         running = false;
         for (Client c : clients) c.close();
         clients.clear();
@@ -227,6 +230,7 @@ public final class BridgeService extends Service {
             }
             Client client = new Client(socket);
             clients.add(client);
+            AppLog.add(this, "iOS 客户端已连接（当前 " + clients.size() + " 个）");
             Thread thread = new Thread(client, "bridge-client");
             thread.setDaemon(true);
             thread.start();
@@ -303,6 +307,7 @@ public final class BridgeService extends Service {
                                 r.put("pkg_icon", pkg);
                                 r.put("png", png);
                                 offer(r.toString());
+                                AppLog.add(BridgeService.this, "向 iOS 发送应用图标：" + pkg);
                             }
                         }
                     } catch (Exception ignored) {
@@ -315,7 +320,9 @@ public final class BridgeService extends Service {
         }
 
         void close() {
+            boolean first;
             synchronized (this) {
+                first = !closed;
                 closed = true;
                 notifyAll();
             }
@@ -324,6 +331,7 @@ public final class BridgeService extends Service {
                 socket.close();
             } catch (IOException ignored) {
             }
+            if (first) AppLog.add(BridgeService.this, "iOS 客户端断开（当前 " + clients.size() + " 个）");
         }
     }
 
