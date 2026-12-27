@@ -13,16 +13,15 @@ import java.util.Locale;
 final class Pairing {
     private static final String PREFS = "notifylink";
     private static final String KEY = "pair_token";
-    private static final String ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 去掉易混淆的 0/O/1/I
 
     private Pairing() {
     }
 
-    /** 没有就生成一个 8 位随机码并保存。 */
+    /** 没有、或旧版留下的不是 4 位数字，就生成新的 4 位数字码并保存。 */
     static synchronized String token(Context c) {
         SharedPreferences p = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String t = p.getString(KEY, null);
-        if (t == null || t.isEmpty()) {
+        if (t == null || !t.matches("\\d{4}")) {
             t = generate();
             p.edit().putString(KEY, t).apply();
         }
@@ -49,10 +48,6 @@ final class Pairing {
 
     private static String generate() {
         SecureRandom rnd = new SecureRandom();
-        StringBuilder sb = new StringBuilder(8);
-        for (int i = 0; i < 8; i++) {
-            sb.append(ALPHABET.charAt(rnd.nextInt(ALPHABET.length())));
-        }
-        return sb.toString();
+        return String.format(Locale.ROOT, "%04d", rnd.nextInt(10000));
     }
 }

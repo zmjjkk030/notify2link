@@ -933,8 +933,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [stack addArrangedSubview:[self row:@"宿主地址" trailing:_host]];
   [stack addArrangedSubview:[self row:@"端口" trailing:_port]];
 
-  _token = [self fieldWithPlaceholder:@"8 位配对码" text:token keyboard:UIKeyboardTypeASCIICapable];
-  _token.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+  _token = [self fieldWithPlaceholder:@"4 位数字配对码" text:token keyboard:UIKeyboardTypeNumberPad];
   _token.autocorrectionType = UITextAutocorrectionTypeNo;
   [stack addArrangedSubview:[self row:@"配对码" trailing:_token]];
 
@@ -983,7 +982,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [self applyState:IDClientStateDisconnected detail:@"填好配对码后点「连接」"];
   [self refreshDiag];
   [[IDNotifier shared] requestAuthorizationIfNeeded];
-  if (autoConnect && token.length) [self toggleConnect];
+  if (autoConnect && token.length == 4) [self toggleConnect];
 }
 
 - (void)toggleConnect {
@@ -1001,11 +1000,13 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   NSString *host = _host.text.length ? _host.text : @"127.0.0.1";
   NSInteger port = _port.text.length ? _port.text.integerValue : 8765;
   NSString *token = [_token.text stringByTrimmingCharactersInSet:
-      [NSCharacterSet whitespaceAndNewlineCharacterSet]].uppercaseString;
-  if (token.length == 0) {
+      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+  NSCharacterSet *nonDigits = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+  BOOL tokenOk = token.length == 4 && [token rangeOfCharacterFromSet:nonDigits].location == NSNotFound;
+  if (!tokenOk) {
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"需要配对码"
-                         message:@"先在 Android 的「通知桥」里复制配对码，再填到这里。"
+        alertControllerWithTitle:@"需要 4 位数字配对码"
+                         message:@"先在 Android 的「通知桥」里复制最新的 4 位配对码，再填到这里。"
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"好"
                                               style:UIAlertActionStyleDefault
@@ -1498,7 +1499,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [stack addArrangedSubview:settings];
 
   UILabel *version = [UILabel new];
-  version.text = @"NotifyLink 1.7";
+  version.text = @"NotifyLink 1.8";
   version.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
   version.textColor = UIColor.tertiaryLabelColor;
   version.textAlignment = NSTextAlignmentCenter;

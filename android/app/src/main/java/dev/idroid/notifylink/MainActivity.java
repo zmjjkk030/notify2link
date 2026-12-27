@@ -121,7 +121,9 @@ public final class MainActivity extends Activity {
         row(perms, 2, res("ic_bell", android.R.drawable.ic_popup_reminder), "常驻通知权限", v ->
                 open(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                         .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())));
-        text(perms, "国产 ROM 还要在系统设置里允许「自启动 / 后台运行 / 后台弹出界面」，"
+        actionRow(perms, res("ic_repeat", android.R.drawable.ic_menu_rotate), "自启动 / 后台管理",
+                "点按进入系统自启动设置（不同机型入口不同）", v -> openAutostart());
+        text(perms, "国产 ROM 还要允许「后台运行 / 后台弹出界面」，"
                 + "并在多任务里锁定本应用和 iDroid，否则后台会被冻结，收不到消息。", 13, DIM);
 
         logView = new LogView(this);
@@ -428,20 +430,84 @@ public final class MainActivity extends Activity {
         return b;
     }
 
-    /** 权限行：左侧功能图标，中间名称和状态，右侧对勾或警告。 */
+    /** 权限行：左侧功能图标，中间名称和状态，右侧对勾或警告。图标不加底部边距，避免整行看起来歪。 */
     private void row(LinearLayout parent, int i, int res, String name, View.OnClickListener click) {
         LinearLayout r = card(parent);
         r.setOrientation(LinearLayout.HORIZONTAL);
         r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(14), dp(12), dp(14), dp(12));
         r.setOnClickListener(click);
         r.setFocusable(true);
-        rowIcon[i][0] = icon(r, res, 44, 10);
+        rowIcon[i][0] = plainIcon(res, 44, 10);
+        r.addView(rowIcon[i][0]);
         LinearLayout mid = column();
-        text(mid, name, 16, Color.WHITE);
+        TextView title = text(mid, name, 16, Color.WHITE);
+        title.setSingleLine(true);
         rowState[i] = text(mid, "", 13, DIM);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
         p.leftMargin = dp(14);
         r.addView(mid, p);
-        rowIcon[i][1] = icon(r, res("ic_check", android.R.drawable.star_on), 28, 2);
+        rowIcon[i][1] = plainIcon(res("ic_check", android.R.drawable.star_on), 28, 2);
+        r.addView(rowIcon[i][1]);
+    }
+
+    /** 不带底部边距的图标，供横向的行内使用。 */
+    private ImageView plainIcon(int res, int size, int pad) {
+        ImageView v = new ImageView(this);
+        v.setImageResource(res);
+        v.setPadding(dp(pad), dp(pad), dp(pad), dp(pad));
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(size), dp(size)));
+        return v;
+    }
+
+    private void actionRow(LinearLayout parent, int res, String title, String sub, View.OnClickListener click) {
+        LinearLayout r = card(parent);
+        r.setOrientation(LinearLayout.HORIZONTAL);
+        r.setGravity(Gravity.CENTER_VERTICAL);
+        r.setPadding(dp(14), dp(12), dp(14), dp(12));
+        r.setOnClickListener(click);
+        r.setFocusable(true);
+        r.addView(plainIcon(res, 44, 10));
+        LinearLayout mid = column();
+        TextView t = text(mid, title, 16, Color.WHITE);
+        t.setSingleLine(true);
+        text(mid, sub, 12, DIM);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, -2, 1f);
+        p.leftMargin = dp(14);
+        r.addView(mid, p);
+        TextView arrow = text(r, "›", 22, DIM);
+        arrow.setGravity(Gravity.CENTER);
+    }
+
+    /** 各厂商自启动/启动管理页入口不同，按常见组件依次尝试，找不到就退回应用信息页。 */
+    private void openAutostart() {
+        String[][] candidates = {
+            {"com.hihonor.systemmanager", "com.hihonor.systemmanager.appcontrol.activity.StartupAppControlActivity"},
+            {"com.hihonor.systemmanager", "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"},
+            {"com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"},
+            {"com.huawei.systemmanager", "com.huawei.systemmanager.optimize.bootstart.BootStartActivity"},
+            {"com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"},
+            {"com.coloros.safecenter", "com.coloros.safecenter.startup.StaringUpActivity"},
+            {"com.oplus.safecenter", "com.oplus.safecenter.startup.StaringUpActivity"},
+            {"com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"},
+            {"com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"},
+            {"com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity"},
+        };
+        PackageManager pm = getPackageManager();
+        for (String[] c : candidates) {
+            Intent i = new Intent();
+            i.setComponent(new ComponentName(c[0], c[1]));
+            if (pm.resolveActivity(i, 0) != null) {
+                try {
+                    startActivity(i);
+                    return;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName())));
+        Toast.makeText(this, "未找到自启动设置页，请在应用信息里手动允许自启动/后台运行",
+                Toast.LENGTH_LONG).show();
     }
 }
