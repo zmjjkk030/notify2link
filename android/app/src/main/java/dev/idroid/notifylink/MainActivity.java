@@ -174,7 +174,7 @@ public final class MainActivity extends Activity {
         if (error != null) { title = "启动失败"; sub = error; color = RED; }
         else if (!access) { title = "需要通知使用权"; sub = "到“权限”页开启"; }
         else if (!listening) { title = "监听未连接"; sub = "关掉通知使用权再打开，或重启手机"; }
-        else if (!running) { title = "桥接已停止"; sub = "点“启动桥接”开始转发"; color = OFF; glyph = res("ic_stop", android.R.drawable.ic_media_stop); }
+        else if (!running) { title = "桥接已停止"; sub = "点“启动桥接”开始转发"; color = OFF; glyph = res("ic_stop", android.R.drawable.ic_media_pause); }
         else if (clients == 0) { title = "等待 iDroid 连接"; sub = "在 iDroid 里打开通知桥，地址 127.0.0.1:" + BridgeService.PORT; glyph = res("ic_phone", android.R.drawable.ic_menu_call); }
         else { title = "正在转发"; sub = "已连接 " + clients + " 个 iOS 客户端"; color = GREEN; glyph = res("ic_check", android.R.drawable.star_on); }
         heroIcon.setImageResource(glyph);
@@ -192,7 +192,7 @@ public final class MainActivity extends Activity {
 
         toggle.setText(running ? "停止桥接" : "启动桥接");
         toggle.setBackground(round(running ? OFF : BLUE, 14));
-        setIcon(toggle, running ? res("ic_stop", android.R.drawable.ic_media_stop) : res("ic_play", android.R.drawable.ic_media_play));
+        setIcon(toggle, running ? res("ic_stop", android.R.drawable.ic_media_pause) : res("ic_play", android.R.drawable.ic_media_play));
 
         boolean[] ok = {access,
                 getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()),
