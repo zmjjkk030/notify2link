@@ -230,16 +230,18 @@ public final class BridgeService extends Service {
             }
             Client client = new Client(socket);
             clients.add(client);
-            AppLog.add(this, "iOS 客户端已连接（当前 " + clients.size() + " 个）");
-            Thread thread = new Thread(client, "bridge-client");
-            thread.setDaemon(true);
-            thread.start();
+            AppLog.add(this, "iOS 客户端已连接，等待配对码校验（当前 " + clients.size() + " 个）");
             Thread reader = new Thread(client::readClient, "bridge-client-read");
             reader.setDaemon(true);
             reader.start();
-            client.offer("{\"hello\":1,\"replay\":" + REPLAY + "}");
-            for (String line : snapshot()) client.offer(line);
         }
+    }
+
+    /** 重置配对码后断开所有已连接的 iOS 客户端，让它们用新码重新配对。 */
+    static void disconnectClients() {
+        BridgeService s = instance;
+        if (s == null) return;
+        for (Client c : new ArrayList<>(s.clients)) c.close();
     }
 
     private void broadcast(String line) {
@@ -291,10 +293,38 @@ public final class BridgeService extends Service {
             }
         }
 
-        /** 读 iOS 发来的请求：目前只有 {"need_icon":"包名"}，回一条 {"pkg_icon":"包名","png":"..."}。 */
+        /** 读 iOS 发来的内容：首行必须是 {"auth":"配对码"}，校验通过后才开始推送通知。 */
         void readClient() {
             try (BufferedReader in = new BufferedReader(new InputStreamReader(
                     socket.getInputStream(), StandardCharsets.UTF_8))) {
+                socket.setSoTimeout(10000);
+                String first = in.readLine();
+                String token = null;
+                try {
+                    if (first != null) token = new JSONObject(first).optString("auth", null);
+                } catch (Exception ignored) {
+                }
+                if (!Pairing.check(BridgeService.this, token)) {
+                    try {
+                        socket.getOutputStream().write(
+                                "{\"auth_denied\":1}\n".getBytes(StandardCharsets.UTF_8));
+                        socket.getOutputStream().flush();
+                    } catch (Exception ignored) {
+                    }
+                    AppLog.add(BridgeService.this, "iOS 客户端配对码校验失败，已断开");
+                    close();
+                    return;
+                }
+                socket.setSoTimeout(0);
+                AppLog.add(BridgeService.this, "iOS 客户端配对校验通过");
+
+                // 校验通过后才把连接交给写线程，开始发 hello/补发/实时通知。
+                offer("{\"hello\":1,\"replay\":" + REPLAY + "}");
+                for (String line : snapshot()) offer(line);
+                Thread writer = new Thread(this, "bridge-client");
+                writer.setDaemon(true);
+                writer.start();
+
                 String line;
                 while ((line = in.readLine()) != null) {
                     try {

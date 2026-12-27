@@ -27,6 +27,7 @@
 static NSString *const kHostKey = @"host";
 static NSString *const kPortKey = @"port";
 static NSString *const kAutoKey = @"auto";
+static NSString *const kTokenKey = @"pairToken";
 // 通知权限/收到条数/投递结果发生变化时，UI 用这个通知刷新诊断信息。
 static NSString *const IDNotifyStateChanged = @"IDNotifyStateChanged";
 
@@ -535,6 +536,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   NSLock *_writeLock;
   volatile BOOL _wanted;   // 用户希望保持连接（断开后要不要自动重连，看这个）
   volatile BOOL _open;     // 当前这条连接已经通了
+  volatile BOOL _authDenied; // 本次连接被 Android 端以配对码错误拒绝
   volatile NSUInteger _gen; // 连接代数：teardown 时 +1，让旧的线程/回调失效
   NSMutableSet<NSString *> *_iconRequested; // 本次连接已经向 Android 要过图标的包名
 }
@@ -558,6 +560,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   NSUInteger gen = _gen;
   [_buffer setData:[NSData data]];   // 清掉上一次断线残留的半截行
   [_iconRequested removeAllObjects];
+  _authDenied = NO;
 
   NSString *host = _host.length ? _host : @"127.0.0.1";
   NSInteger port = _port > 0 ? _port : 8765;
@@ -653,12 +656,13 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof rcv);
 
   _fd = fd;
-  _open = YES;
-  [self report:IDClientStateConnected detail:@"已连接，等待通知"];
+  _open = NO;
+  [self report:IDClientStateConnecting detail:@"已连接，校验配对码…"];
 
-  NSData *hello = [@"{\"hello\":1,\"client\":\"NotifyLink/1.0\"}\n"
-                      dataUsingEncoding:NSUTF8StringEncoding];
-  [self sendData:hello];
+  // 第一行必须是配对码；Android 校验通过后才回 hello，收到 hello 才算真正连上。
+  NSString *token = [[NSUserDefaults standardUserDefaults] stringForKey:kTokenKey] ?: @"";
+  [self sendJSONLine:@{@"auth": token}];
+  [self sendJSONLine:@{@"hello": @1, @"client": @"NotifyLink/1.0"}];
 
   [NSThread detachNewThreadSelector:@selector(readLoop:)
                            toTarget:self
@@ -758,8 +762,9 @@ typedef NS_ENUM(NSInteger, IDClientState) {
     if (_gen != gen || !_wanted) return;
     dispatch_async(dispatch_get_main_queue(), ^{
       if (self->_gen != gen || !self->_wanted) return;
+      NSString *why = self->_authDenied ? @"配对码不正确，请检查两端配对码" : reason;
       [self report:IDClientStateDisconnected
-            detail:[NSString stringWithFormat:@"断开（%@），3 秒后重连", reason]];
+            detail:[NSString stringWithFormat:@"断开（%@），3 秒后重连", why]];
       [self teardown];
       [self retry];
     });
@@ -825,6 +830,18 @@ typedef NS_ENUM(NSInteger, IDClientState) {
       [[IDNotifier shared] noteControlLine:[NSString stringWithFormat:@"非JSON：%@", raw ?: @"?"]];
       continue;
     }
+    // 认证成功：Android 校验配对码通过后发来的 hello；收到它才算真正连上。
+    if (json[@"hello"] && !_open) {
+      _open = YES;
+      [self report:IDClientStateConnected detail:@"等待 Android 通知"];
+      continue;
+    }
+    // 配对码被 Android 拒绝：显示明确原因，等对端关闭后进入重试。
+    if (json[@"auth_denied"]) {
+      _authDenied = YES;
+      [self report:IDClientStateDisconnected detail:@"配对码不正确，请检查两端配对码"];
+      continue;
+    }
     // 图标响应：{"pkg_icon":"com.foo","png":"<base64>"}，只存不弹。
     NSString *iconPkg = json[@"pkg_icon"];
     if ([iconPkg isKindOfClass:[NSString class]] && iconPkg.length) {
@@ -857,10 +874,13 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 @implementation NotifyLinkController {
   UITextField *_host;
   UITextField *_port;
+  UITextField *_token;
   UISwitch *_auto;
   UIButton *_connect;
   UILabel *_status;
+  UILabel *_statusDetail;
   UILabel *_diag;
+  UIView *_statusDot;
   IDClient *_client;
 }
 
@@ -873,6 +893,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   NSString *host = [defaults stringForKey:kHostKey] ?: @"127.0.0.1";
   NSInteger port = [defaults integerForKey:kPortKey];
   if (port <= 0) port = 8765;
+  NSString *token = [defaults stringForKey:kTokenKey] ?: @"";
   BOOL autoConnect = [defaults objectForKey:kAutoKey] ? [defaults boolForKey:kAutoKey] : YES;
 
   UIScrollView *scroll = [UIScrollView new];
@@ -881,19 +902,41 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 
   UIStackView *stack = [UIStackView new];
   stack.axis = UILayoutConstraintAxisVertical;
-  stack.spacing = 14;
+  stack.spacing = 10;
   stack.translatesAutoresizingMaskIntoConstraints = NO;
   [scroll addSubview:stack];
 
-  UILabel *intro = [self caption:@"宿主手机上先装「通知桥」APK、授权通知使用权并启动，"
-                                  "这里保持 127.0.0.1:8765 即可。"];
-  [stack addArrangedSubview:intro];
+  // ---- 连接状态 ----
+  [stack addArrangedSubview:[self sectionTitle:@"连接状态"]];
+  _statusDot = [UIView new];
+  _statusDot.translatesAutoresizingMaskIntoConstraints = NO;
+  _statusDot.layer.cornerRadius = 6;
+  [_statusDot.widthAnchor constraintEqualToConstant:12].active = YES;
+  [_statusDot.heightAnchor constraintEqualToConstant:12].active = YES;
+  _status = [UILabel new];
+  _status.font = [UIFont systemFontOfSize:22 weight:UIFontWeightSemibold];
+  UIStackView *statusHead = [[UIStackView alloc] initWithArrangedSubviews:@[_statusDot, _status]];
+  statusHead.axis = UILayoutConstraintAxisHorizontal;
+  statusHead.spacing = 8;
+  statusHead.alignment = UIStackViewAlignmentCenter;
+  _statusDetail = [UILabel new];
+  _statusDetail.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+  _statusDetail.textColor = UIColor.secondaryLabelColor;
+  _statusDetail.numberOfLines = 0;
+  [stack addArrangedSubview:[self cardWithViews:@[statusHead, _statusDetail]]];
 
+  // ---- 连接设置 ----
+  [stack addArrangedSubview:[self sectionTitle:@"连接设置"]];
   _host = [self fieldWithPlaceholder:@"127.0.0.1" text:host keyboard:UIKeyboardTypeNumbersAndPunctuation];
   _port = [self fieldWithPlaceholder:@"8765" text:[NSString stringWithFormat:@"%ld", (long)port]
                             keyboard:UIKeyboardTypeNumberPad];
   [stack addArrangedSubview:[self row:@"宿主地址" trailing:_host]];
   [stack addArrangedSubview:[self row:@"端口" trailing:_port]];
+
+  _token = [self fieldWithPlaceholder:@"8 位配对码" text:token keyboard:UIKeyboardTypeASCIICapable];
+  _token.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+  _token.autocorrectionType = UITextAutocorrectionTypeNo;
+  [stack addArrangedSubview:[self row:@"配对码" trailing:_token]];
 
   _auto = [UISwitch new];
   _auto.on = autoConnect;
@@ -905,13 +948,14 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [_connect addTarget:self action:@selector(toggleConnect) forControlEvents:UIControlEventTouchUpInside];
   [stack addArrangedSubview:_connect];
 
-  _status = [self caption:@"未连接"];
-  _status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
-  [self applyState:IDClientStateDisconnected detail:@"未连接"];
-  [stack addArrangedSubview:_status];
-
-  _diag = [self caption:@"iOS 通知权限：查询中…\n收到 0 条"];
-  [stack addArrangedSubview:_diag];
+  // ---- 诊断信息 ----
+  [stack addArrangedSubview:[self sectionTitle:@"诊断信息"]];
+  _diag = [UILabel new];
+  _diag.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+  _diag.textColor = UIColor.secondaryLabelColor;
+  _diag.numberOfLines = 0;
+  _diag.text = @"查询中…";
+  [stack addArrangedSubview:[self cardWithViews:@[_diag]]];
 
   [stack addArrangedSubview:[self caption:@"保活：本 app 靠静音音频留在后台，耗电会比平时多一点；"
                                             "不想常驻就在多任务里划掉它。"]];
@@ -924,21 +968,22 @@ typedef NS_ENUM(NSInteger, IDClientState) {
                                            selector:@selector(onDiagEvent:)
                                                name:UIApplicationDidBecomeActiveNotification
                                              object:nil];
-  [self refreshDiag];
 
   [NSLayoutConstraint activateConstraints:@[
     [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
     [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
     [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
     [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-    [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:20],
+    [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
     [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24],
-    [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:20],
-    [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-20],
+    [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:16],
+    [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-16],
   ]];
 
+  [self applyState:IDClientStateDisconnected detail:@"填好配对码后点「连接」"];
+  [self refreshDiag];
   [[IDNotifier shared] requestAuthorizationIfNeeded];
-  if (autoConnect) [self toggleConnect];
+  if (autoConnect && token.length) [self toggleConnect];
 }
 
 - (void)toggleConnect {
@@ -947,7 +992,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
     _client.delegate = nil;
     _client = nil;
     [self setConnectTitle:@"连接"];
-    [self applyState:IDClientStateDisconnected detail:@"未连接"];
+    [self applyState:IDClientStateDisconnected detail:@"已断开"];
     [IDKeepAlive stop];
     return;
   }
@@ -955,8 +1000,22 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
   NSString *host = _host.text.length ? _host.text : @"127.0.0.1";
   NSInteger port = _port.text.length ? _port.text.integerValue : 8765;
+  NSString *token = [_token.text stringByTrimmingCharactersInSet:
+      [NSCharacterSet whitespaceAndNewlineCharacterSet]].uppercaseString;
+  if (token.length == 0) {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"需要配对码"
+                         message:@"先在 Android 的「通知桥」里复制配对码，再填到这里。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                              style:UIAlertActionStyleDefault
+                                            handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+    return;
+  }
   [defaults setObject:host forKey:kHostKey];
   [defaults setInteger:port forKey:kPortKey];
+  [defaults setObject:token forKey:kTokenKey];
   [defaults setBool:_auto.on forKey:kAutoKey];
 
   [IDKeepAlive start];
@@ -973,19 +1032,27 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 }
 
 - (void)applyState:(IDClientState)state detail:(NSString *)detail {
-  _status.text = detail.length ? detail : @"未连接";
+  NSString *title;
+  UIColor *color;
   switch (state) {
     case IDClientStateConnected:
-      _status.textColor = UIColor.systemGreenColor;
+      title = @"已连接";
+      color = UIColor.systemGreenColor;
       break;
     case IDClientStateConnecting:
+      title = @"连接中";
       // 浅色背景上纯黄看不清，用偏橙的黄色。
-      _status.textColor = [UIColor colorWithRed:0.86 green:0.55 blue:0.0 alpha:1.0];
+      color = [UIColor colorWithRed:0.86 green:0.55 blue:0.0 alpha:1.0];
       break;
     default:
-      _status.textColor = UIColor.systemRedColor;
+      title = @"未连接";
+      color = UIColor.systemRedColor;
       break;
   }
+  _status.text = title;
+  _status.textColor = color;
+  _statusDot.backgroundColor = color;
+  _statusDetail.text = detail.length ? detail : @"";
 }
 
 - (void)onDiagEvent:(NSNotification *)note {
@@ -1031,6 +1098,33 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   UIButtonConfiguration *conf = _connect.configuration;
   conf.title = title;
   _connect.configuration = conf;
+}
+
+- (UILabel *)sectionTitle:(NSString *)text {
+  UILabel *l = [UILabel new];
+  l.text = text;
+  l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+  l.textColor = UIColor.secondaryLabelColor;
+  return l;
+}
+
+- (UIView *)cardWithViews:(NSArray<UIView *> *)views {
+  UIView *card = [UIView new];
+  card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+  card.layer.cornerRadius = 16;
+  card.layer.cornerCurve = kCACornerCurveContinuous;
+  UIStackView *v = [[UIStackView alloc] initWithArrangedSubviews:views];
+  v.axis = UILayoutConstraintAxisVertical;
+  v.spacing = 6;
+  v.translatesAutoresizingMaskIntoConstraints = NO;
+  [card addSubview:v];
+  [NSLayoutConstraint activateConstraints:@[
+    [v.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+    [v.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+    [v.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+    [v.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+  ]];
+  return card;
 }
 
 #pragma mark 小工具
@@ -1360,6 +1454,111 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 
 @end
 
+#pragma mark - 说明界面
+
+@interface IDHelpController : UIViewController
+@end
+
+@implementation IDHelpController
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.title = @"说明";
+  self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+
+  UIScrollView *scroll = [UIScrollView new];
+  scroll.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view addSubview:scroll];
+
+  UIStackView *stack = [UIStackView new];
+  stack.axis = UILayoutConstraintAxisVertical;
+  stack.spacing = 12;
+  stack.translatesAutoresizingMaskIntoConstraints = NO;
+  [scroll addSubview:stack];
+
+  [stack addArrangedSubview:[self title:@"使用步骤"]];
+  [stack addArrangedSubview:[self cardWithViews:@[
+    [self step:@"1. 在 Android 手机上安装「通知桥」APK，并开启通知使用权。"],
+    [self step:@"2. 打开 Android 通知桥，点「启动桥接」，复制状态页的 8 位配对码。"],
+    [self step:@"3. 在 iDroid 里打开本 App，把配对码填到「连接」页，点「连接」。"],
+    [self step:@"4. 在系统设置里允许本 App 通知；Android 端允许后台运行/电池无限制，避免被系统冻结。"],
+  ]]];
+
+  [stack addArrangedSubview:[self title:@"说明"]];
+  [stack addArrangedSubview:[self cardWithViews:@[
+    [self step:@"只有同一台手机上的 iDroid 能用；两端在 127.0.0.1 回环内通信，不经过任何服务器。"],
+    [self step:@"通知左侧的 App 图标固定是「通知桥」自己；来源 App 的图标会作为通知附件缩略图或在历史列表中显示。"],
+    [self step:@"「历史」页按来源 App 分组，点开可看最近 300 条消息，右上角可清空。"],
+  ]]];
+
+  UIButtonConfiguration *conf = UIButtonConfiguration.filledButtonConfiguration;
+  conf.title = @"打开系统设置（通知权限）";
+  UIButton *settings = [UIButton buttonWithConfiguration:conf primaryAction:nil];
+  [settings addTarget:self action:@selector(openSettings) forControlEvents:UIControlEventTouchUpInside];
+  [stack addArrangedSubview:settings];
+
+  UILabel *version = [UILabel new];
+  version.text = @"NotifyLink 1.7";
+  version.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+  version.textColor = UIColor.tertiaryLabelColor;
+  version.textAlignment = NSTextAlignmentCenter;
+  [stack addArrangedSubview:version];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [scroll.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
+    [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+    [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16],
+    [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24],
+    [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:16],
+    [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-16],
+  ]];
+}
+
+- (UILabel *)title:(NSString *)text {
+  UILabel *l = [UILabel new];
+  l.text = text;
+  l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+  l.textColor = UIColor.secondaryLabelColor;
+  return l;
+}
+
+- (UILabel *)step:(NSString *)text {
+  UILabel *l = [UILabel new];
+  l.text = text;
+  l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+  l.textColor = UIColor.labelColor;
+  l.numberOfLines = 0;
+  return l;
+}
+
+- (UIView *)cardWithViews:(NSArray<UIView *> *)views {
+  UIView *card = [UIView new];
+  card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+  card.layer.cornerRadius = 16;
+  card.layer.cornerCurve = kCACornerCurveContinuous;
+  UIStackView *v = [[UIStackView alloc] initWithArrangedSubviews:views];
+  v.axis = UILayoutConstraintAxisVertical;
+  v.spacing = 10;
+  v.translatesAutoresizingMaskIntoConstraints = NO;
+  [card addSubview:v];
+  [NSLayoutConstraint activateConstraints:@[
+    [v.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+    [v.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+    [v.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+    [v.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+  ]];
+  return card;
+}
+
+- (void)openSettings {
+  NSURL *url = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
+  if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+}
+
+@end
+
 #pragma mark - 入口
 
 @interface NotifyLinkDelegate : UIResponder <UIApplicationDelegate>
@@ -1397,7 +1596,12 @@ typedef NS_ENUM(NSInteger, IDClientState) {
                                                         image:[UIImage systemImageNamed:@"clock.arrow.circlepath"]
                                                           tag:1];
   UITabBarController *tabs = [UITabBarController new];
-  tabs.viewControllers = @[nav, historyNav];
+  UINavigationController *helpNav =
+      [[UINavigationController alloc] initWithRootViewController:[IDHelpController new]];
+  helpNav.tabBarItem = [[UITabBarItem alloc] initWithTitle:@"说明"
+                                                     image:[UIImage systemImageNamed:@"info.circle"]
+                                                       tag:2];
+  tabs.viewControllers = @[nav, historyNav, helpNav];
   self.window.rootViewController = tabs;
   [self.window makeKeyAndVisible];
 }

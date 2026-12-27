@@ -5,6 +5,7 @@ import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.*;
 import android.net.Uri;
 import android.os.*;
@@ -31,7 +32,7 @@ public final class MainActivity extends Activity {
     private LinearLayout page;
     private LogView logView;
     private ImageView heroIcon;
-    private TextView heroTitle, heroSub, recent, permSummary;
+    private TextView heroTitle, heroSub, recent, permSummary, pairCode;
     private Button toggle;
     private int tab;
     private boolean permsOk = true;
@@ -92,6 +93,22 @@ public final class MainActivity extends Activity {
         }).setText("发送测试通知");
         button(page, CARD, res("ic_repeat", android.R.drawable.ic_media_ff), v -> blast()).setText("连续测试 60 秒");
         recent = text(card(page), "", 14, DIM);
+
+        // 配对码：iOS 端连接时首行要带这个码
+        LinearLayout pair = card(page);
+        pair.setOrientation(LinearLayout.HORIZONTAL);
+        pair.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout pairText = column();
+        text(pairText, "配对码（在 iDroid 的「通知桥」里填这个）", 13, DIM);
+        pairCode = text(pairText, Pairing.token(this), 24, Color.WHITE);
+        pairCode.setTypeface(Typeface.MONOSPACE);
+        pair.addView(pairText, new LinearLayout.LayoutParams(0, -2, 1f));
+        Button copyPair = chip("复制", v -> copyToken());
+        Button resetPair = chip("重置", v -> resetToken());
+        LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-2, -2);
+        rp.leftMargin = dp(8);
+        pair.addView(copyPair);
+        pair.addView(resetPair, rp);
 
         // 权限页
         LinearLayout perms = padded();
@@ -227,6 +244,38 @@ public final class MainActivity extends Activity {
     private void refreshNow() {
         page.removeCallbacks(refresh);
         page.post(refresh);
+    }
+
+    private void copyToken() {
+        if (pairCode == null) return;
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("NotifyLink 配对码", pairCode.getText().toString()));
+        Toast.makeText(this, "已复制配对码", Toast.LENGTH_SHORT).show();
+    }
+
+    private void resetToken() {
+        String t = Pairing.regenerate(this);
+        if (pairCode != null) pairCode.setText(t);
+        AppLog.add(this, "配对码已重置，已断开现有 iOS 连接");
+        BridgeService.disconnectClients();
+        refreshNow();
+        Toast.makeText(this, "新配对码：" + t, Toast.LENGTH_LONG).show();
+    }
+
+    private Button chip(String text, View.OnClickListener click) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(12);
+        b.setBackground(round(0xFF2A3650, 99));
+        b.setMinHeight(dp(36));
+        b.setMinimumHeight(dp(36));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(12), 0, dp(12), 0);
+        b.setOnClickListener(click);
+        return b;
     }
 
     private void blast() {
