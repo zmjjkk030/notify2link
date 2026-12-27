@@ -902,13 +902,18 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 
   UIScrollView *scroll = [UIScrollView new];
   scroll.translatesAutoresizingMaskIntoConstraints = NO;
+  scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
   [self.view addSubview:scroll];
 
-  // 点空白处收起键盘（数字键盘没有回车键，必须靠点击或工具栏按钮收）
+  // 点空白处收起键盘：同时挂到页面和滚动容器上（滚动容器会挡住一部分触摸）
   UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
-                                                                       action:@selector(dismissKeyboard)];
+                                                                       action:@selector(handleTap:)];
   tap.cancelsTouchesInView = NO;
-  [self.view addGestureRecognizer:tap];
+  [scroll addGestureRecognizer:tap];
+  UITapGestureRecognizer *viewTap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                           action:@selector(handleTap:)];
+  viewTap.cancelsTouchesInView = NO;
+  [self.view addGestureRecognizer:viewTap];
 
   UIStackView *stack = [UIStackView new];
   stack.axis = UILayoutConstraintAxisVertical;
@@ -1198,13 +1203,24 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   return YES;
 }
 
+- (void)handleTap:(UITapGestureRecognizer *)tap {
+  // 点在输入框上不收起（让用户直接切换输入框），点其它地方才收。
+  UIView *hit = [self.view hitTest:[tap locationInView:self.view] withEvent:nil];
+  while (hit && hit != self.view) {
+    if ([hit isKindOfClass:[UITextField class]] || [hit isKindOfClass:[UITextView class]]) return;
+    hit = hit.superview;
+  }
+  [self.view endEditing:YES];
+}
+
 - (void)dismissKeyboard {
   [self.view endEditing:YES];
 }
 
 /** 数字键盘没有回车键，给端口/配对码输入框加一个「完成」工具栏。 */
 - (UIToolbar *)doneToolbar {
-  UIToolbar *bar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 0, 44)];
+  UIToolbar *bar = [[UIToolbar alloc] initWithFrame:
+      CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width, 44)];
   UIBarButtonItem *flex = [[UIBarButtonItem alloc]
       initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
   UIBarButtonItem *done = [[UIBarButtonItem alloc]
@@ -1527,7 +1543,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [stack addArrangedSubview:settings];
 
   UILabel *version = [UILabel new];
-  version.text = @"NotifyLink 1.11";
+  version.text = @"NotifyLink 1.12";
   version.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
   version.textColor = UIColor.tertiaryLabelColor;
   version.textAlignment = NSTextAlignmentCenter;
