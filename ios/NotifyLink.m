@@ -443,8 +443,12 @@ static NSData *IDMakeSilentWAV(void) {
   [[IDHistoryStore shared] add:payload];
 
   UNMutableNotificationContent *content = [UNMutableNotificationContent new];
-  content.title = title.length ? title : (app.length ? app : @"通知");
-  content.subtitle = title.length && app.length ? app : @"";
+  // iOS 只能把 title 这一行渲染成粗体，subtitle/body 的字体由系统固定（不可控）。
+  // 所以把「来源 App + 原标题（昵称/群名）」合并到粗体第一行，正文放第二行。
+  NSString *appName = app.length ? app : @"通知";
+  NSString *sub = (title.length && ![title isEqualToString:appName]) ? title : @"";
+  content.title = sub.length ? [NSString stringWithFormat:@"%@ · %@", appName, sub] : appName;
+  content.subtitle = @"";
   content.body = text.length ? text : @"";
   content.sound = [UNNotificationSound defaultSound];
   content.threadIdentifier = payload[@"pkg"] ?: @"host";
@@ -1499,7 +1503,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [stack addArrangedSubview:settings];
 
   UILabel *version = [UILabel new];
-  version.text = @"NotifyLink 1.8";
+  version.text = @"NotifyLink 1.10";
   version.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
   version.textColor = UIColor.tertiaryLabelColor;
   version.textAlignment = NSTextAlignmentCenter;
