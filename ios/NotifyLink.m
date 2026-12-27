@@ -904,6 +904,12 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   scroll.translatesAutoresizingMaskIntoConstraints = NO;
   [self.view addSubview:scroll];
 
+  // 点空白处收起键盘（数字键盘没有回车键，必须靠点击或工具栏按钮收）
+  UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                       action:@selector(dismissKeyboard)];
+  tap.cancelsTouchesInView = NO;
+  [self.view addGestureRecognizer:tap];
+
   UIStackView *stack = [UIStackView new];
   stack.axis = UILayoutConstraintAxisVertical;
   stack.spacing = 10;
@@ -939,6 +945,8 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 
   _token = [self fieldWithPlaceholder:@"4 位数字配对码" text:token keyboard:UIKeyboardTypeNumberPad];
   _token.autocorrectionType = UITextAutocorrectionTypeNo;
+  _port.inputAccessoryView = [self doneToolbar];
+  _token.inputAccessoryView = [self doneToolbar];
   [stack addArrangedSubview:[self row:@"配对码" trailing:_token]];
 
   _auto = [UISwitch new];
@@ -990,6 +998,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 }
 
 - (void)toggleConnect {
+  [self.view endEditing:YES];
   if (_client) {
     [_client disconnect];
     _client.delegate = nil;
@@ -1187,6 +1196,21 @@ typedef NS_ENUM(NSInteger, IDClientState) {
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
   [textField resignFirstResponder];
   return YES;
+}
+
+- (void)dismissKeyboard {
+  [self.view endEditing:YES];
+}
+
+/** 数字键盘没有回车键，给端口/配对码输入框加一个「完成」工具栏。 */
+- (UIToolbar *)doneToolbar {
+  UIToolbar *bar = [[UIToolbar alloc] initWithFrame:CGRectMake(0, 0, 0, 44)];
+  UIBarButtonItem *flex = [[UIBarButtonItem alloc]
+      initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil];
+  UIBarButtonItem *done = [[UIBarButtonItem alloc]
+      initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(dismissKeyboard)];
+  bar.items = @[flex, done];
+  return bar;
 }
 
 @end
@@ -1503,7 +1527,7 @@ typedef NS_ENUM(NSInteger, IDClientState) {
   [stack addArrangedSubview:settings];
 
   UILabel *version = [UILabel new];
-  version.text = @"NotifyLink 1.10";
+  version.text = @"NotifyLink 1.11";
   version.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
   version.textColor = UIColor.tertiaryLabelColor;
   version.textAlignment = NSTextAlignmentCenter;
