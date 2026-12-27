@@ -131,15 +131,18 @@ public final class MainActivity extends Activity {
             final int idx = i;
             LinearLayout item = column();
             item.setGravity(Gravity.CENTER);
-            item.setPadding(0, dp(8), 0, dp(8));
+            item.setPadding(0, dp(6), 0, dp(6));
             navIcon[i] = new ImageView(this);
             navIcon[i].setImageResource(icons[i]);
-            item.addView(navIcon[i], new LinearLayout.LayoutParams(dp(24), dp(24)));
-            navText[i] = text(item, names[i], 12, DIM);
+            item.addView(navIcon[i], new LinearLayout.LayoutParams(dp(23), dp(23)));
+            navText[i] = text(item, names[i], 11, DIM);
             navText[i].setGravity(Gravity.CENTER);
             item.setOnClickListener(v -> selectTab(idx));
-            nav.addView(item, new LinearLayout.LayoutParams(0, -2, 1f));
+            nav.addView(item, new LinearLayout.LayoutParams(0, dp(56), 1f));
         }
+        View divider = new View(this);
+        divider.setBackgroundColor(0xFF1E2A42);
+        root.addView(divider, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
         root.addView(nav);
     }
 
@@ -155,7 +158,7 @@ public final class MainActivity extends Activity {
     private void paintNav() {
         for (int i = 0; i < 4; i++) {
             boolean alert = i == 1 && !permsOk;
-            int c = alert ? AMBER : i == tab ? 0xFF6F9BFF : DIM;
+            int c = alert ? AMBER : i == tab ? 0xFF7FA2FF : DIM;
             navIcon[i].setColorFilter(c);
             navText[i].setTextColor(c);
         }
@@ -329,7 +332,9 @@ public final class MainActivity extends Activity {
 
     private LinearLayout card(LinearLayout parent) {
         LinearLayout c = padded();
-        c.setBackground(round(CARD, 16));
+        GradientDrawable bg = round(CARD, 16);
+        bg.setStroke(dp(1), 0xFF2A3650);
+        c.setBackground(bg);
         add(parent, c);
         return c;
     }
