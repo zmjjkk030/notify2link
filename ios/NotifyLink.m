@@ -258,6 +258,7 @@ static NSData *IDMakeSilentWAV(void) {
 @interface IDIconStore : NSObject
 + (instancetype)shared;
 - (UIImage *)iconForPackage:(NSString *)pkg;
+- (NSData *)iconDataForPackage:(NSString *)pkg;
 - (BOOL)hasIconForPackage:(NSString *)pkg;
 - (void)setIconData:(NSData *)data forPackage:(NSString *)pkg;
 @end
@@ -308,6 +309,11 @@ static NSData *IDMakeSilentWAV(void) {
     _icons[pkg] = img;
   }
   return img;
+}
+
+- (NSData *)iconDataForPackage:(NSString *)pkg {
+  if (pkg.length == 0) return nil;
+  return [NSData dataWithContentsOfURL:[self fileURLForPackage:pkg]];
 }
 
 - (BOOL)hasIconForPackage:(NSString *)pkg {
@@ -442,6 +448,28 @@ static NSData *IDMakeSilentWAV(void) {
   content.sound = [UNNotificationSound defaultSound];
   content.threadIdentifier = payload[@"pkg"] ?: @"host";
   content.userInfo = payload;
+
+  // 图标附件：横幅/通知中心里显示来源 App 的缩略图（左侧 App 图标仍然是通知桥）。
+  NSString *iconPkg = [payload[@"pkg"] isKindOfClass:[NSString class]] ? payload[@"pkg"] : nil;
+  NSData *iconData = [[IDIconStore shared] iconDataForPackage:iconPkg];
+  if (iconData.length) {
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nl-attach"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:NULL];
+    // 每次都必须用新文件：系统创建附件后会移动/消费该文件，复用同一路径后续会失败。
+    NSString *path = [dir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@.png", [NSUUID UUID].UUIDString]];
+    if ([iconData writeToFile:path atomically:YES]) {
+      NSError *err = nil;
+      UNNotificationAttachment *att =
+          [UNNotificationAttachment attachmentWithIdentifier:@"appicon"
+                                                         URL:[NSURL fileURLWithPath:path]
+                                                     options:@{UNNotificationAttachmentOptionsTypeHintKey: @"public.png"}
+                                                       error:&err];
+      if (att) content.attachments = @[att];
+      else NSLog(@"NotifyLink: attachment failed %@", err);
+    }
+  }
 
   // 每次新内容都用新的通知标识，避免同 key 的更新把旧横幅静默替换掉。
   UNNotificationRequest *request =
