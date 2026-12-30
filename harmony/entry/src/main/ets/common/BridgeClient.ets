@@ -91,8 +91,9 @@ export class BridgeClient {
       this.handleDrop(gen, '连接已断开，3 秒后重连');
     });
     tcp.on('error', (err: BusinessError) => {
+      const code: number = err && err.code !== undefined ? err.code : -1;
       const reason: string = err && err.message ? err.message : '未知错误';
-      this.handleDrop(gen, '连接出错：' + reason);
+      this.handleDrop(gen, this.describeConnectError(code, reason));
     });
 
     const address: socket.NetAddress = {
@@ -107,7 +108,10 @@ export class BridgeClient {
     try {
       await tcp.connect(options);
     } catch (err) {
-      this.handleDrop(gen, '连接失败，3 秒后重试');
+      const e = err as BusinessError;
+      const code: number = e && e.code !== undefined ? e.code : -1;
+      const message: string = e && e.message ? e.message : '未知错误';
+      this.handleDrop(gen, this.describeConnectError(code, message) + '，3 秒后重试');
       return;
     }
     if (!this.wanted || gen !== this.gen) {
@@ -118,6 +122,20 @@ export class BridgeClient {
     await this.sendLine('{"auth":"' + this.token + '"}');
     await this.sendLine('{"hello":1,"client":"NotifyLinkHap/1.0"}');
     this.log('已发送配对码，等待 Android 校验');
+  }
+
+  private describeConnectError(code: number, message: string): string {
+    const lower: string = message.toLowerCase();
+    if (code === 2301111 || lower.indexOf('refused') >= 0) {
+      return '连接被拒绝（' + code + '）：请确认 Android 端已点「启动桥接」，且 8765 没被占用';
+    }
+    if (code === 2303210) {
+      return '连接超时（' + code + '）：Android 端通知桥可能没运行';
+    }
+    if (code === 2301001 || code === 201) {
+      return '网络权限被拒绝（' + code + '）：请检查 HAP 的 INTERNET 权限';
+    }
+    return '连接失败（' + code + '）：' + message;
   }
 
   private handleDrop(gen: number, detail: string): void {

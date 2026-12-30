@@ -52,22 +52,23 @@ Droidmony 的文档（[`docs/how-it-works.md`](https://github.com/NarYuki/Droidm
 
 ## 已实现（MVP）
 
-- 一个页面：连接状态、宿主地址/端口/4 位配对码、连接/断开、历史消息、诊断日志。
-- 连接：`@ohos.net.socket` TCPSocket，自动重连（每 3 秒；配对码错误时不重连）。
+- **底部三个标签**：`连接` / `历史` / `说明`，对应图标和选中态高亮；页面切换不会断开当前连接。
+- **连接页**：连接状态卡（已连接/连接中/连接失败的颜色与具体原因）、宿主地址/端口/4 位配对码、连接/断开按钮、诊断日志、前台原型提示。
+- **历史页**：按来源 App 分组，默认折叠，点分组展开；最多 200 条；可一键清空；重复消息去重。
+- 连接：`@ohos.net.socket` TCPSocket，自动重连（每 3 秒；配对码错误时不重连）；连接失败时显示具体错误码与原因。
 - 本地通知：`notificationManager.publish()`，通知渠道 `SOCIAL_COMMUNICATION`；标题为 **`来源 App · 原标题`**，正文为通知内容。
 - 权限：启动后调用 `notificationManager.addSlot()` 与 `requestEnableNotification(this.context)`，拉起系统通知授权弹窗。
 - 历史：文件 `filesDir/history.json`，最多保留 200 条；启动时加载，重连补发时会去重。
 - 配置：`filesDir/config.json` 保存上次的 host/port/token。
-- 配对码错误、连接断开、TCP 错误、通知发布失败都会显示在状态或日志里。
+- 外观：深色背景，窗口/状态栏/导航栏同步为深色；当前版本 1.1.0。
 
 ## 当前限制（重要）
 
 1. **后台保活尚未实现。** 现在离开通知桥 App 后，HarmonyOS 可能挂起它，socket 随之停掉；请先保持本 App 在前台测试。后台方案见“后续计划”。
 2. **没有来源 App 的真实图标。** 鸿蒙通知左侧主图标是「通知桥」自己的图标；历史列表目前用 App 名首字母色块，不是微信等 App 的图标。Android 端已经支持通过 `need_icon` 发 96×96 PNG，下一步在 HAP 里请求并缓存即可。
 3. **通知点击没有跳转。** 还没有给 `NotificationRequest` 绑定 `WantAgent`；点击通知只会进入系统默认行为。后续可绑定“打开通知桥”或做点击回传。
-4. **历史列表是平铺的**，还没有按 App 折叠分组。
-5. **HAP 是未签名的**，由 Droidmony 在安装时签名（`Installer.hap()` 默认行为）；不适合上架 AppGallery。
-6. 构建目标为 HarmonyOS SDK **6.1.1(24)**、最低兼容 **6.0.0(20)**；Droidmony 的固件是 HarmonyOS 7，理论上兼容，需真机确认。
+4. **HAP 是未签名的**，由 Droidmony 在安装时签名（`Installer.hap()` 默认行为）；不适合上架 AppGallery。
+5. 构建目标为 HarmonyOS SDK **6.1.1(24)**、最低兼容 **6.0.0(20)**；Droidmony 的固件是 HarmonyOS 7，理论上兼容，需真机确认。
 
 ## 构建
 

@@ -16,6 +16,15 @@ export interface HistoryItem {
   time: number;
 }
 
+/** One app's slice of the history, as shown in the grouped 历史 tab. */
+export interface HistoryGroup {
+  key: string;
+  app: string;
+  pkg: string;
+  items: HistoryItem[];
+  latest: number;
+}
+
 /**
  * Every line that can arrive from the Android bridge.
  * All fields are optional because one line only carries a few of them.
