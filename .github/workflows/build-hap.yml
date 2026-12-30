@@ -1,0 +1,53 @@
+name: build-hap
+
+# 用 DevEco 命令行工具（hvigorw + HarmonyOS SDK）在 ubuntu runner 上编译鸿蒙 HAP。
+# 产物是未签名 HAP；装进 Droidmony 时由它在本机签名。
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'harmony/**'
+      - '.github/workflows/build-hap.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-hap-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 DevEco 命令行工具（hvigorw / ohpm / HarmonyOS SDK）
+        uses: isaced/setup-ohos@v1
+        with:
+          hvigor: true
+
+      - name: 安装 ohpm 依赖
+        working-directory: harmony
+        run: ohpm install
+
+      - name: 编译 HAP
+        working-directory: harmony
+        run: hvigorw assembleHap --mode module -p module=entry@default -p buildMode=debug
+
+      - name: 校验产物
+        working-directory: harmony
+        run: |
+          set -eu
+          HAP=$(find entry/build -name '*.hap' -type f | head -1)
+          test -n "$HAP"
+          ls -l "$HAP"
+          unzip -l "$HAP" | head -30
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NotifyLink-harmony-hap
+          path: harmony/entry/build/**/*.hap
+          if-no-files-found: error
+          overwrite: true
