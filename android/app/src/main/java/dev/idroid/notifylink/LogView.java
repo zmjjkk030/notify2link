@@ -90,7 +90,7 @@ public final class LogView extends LinearLayout {
             sb.append(lines.get(i)).append('\n');
         }
         String text = lines.isEmpty()
-                ? "还没有使用日志。\n启动桥接、连接 iDroid、转发通知等事件会记录在这里。"
+                ? "还没有使用日志。\n启动桥接、连接接收端（iDroid / Droidmony）、转发通知等事件会记录在这里。"
                 : sb.toString();
         if (!text.contentEquals(body.getText())) {
             body.setText(text);

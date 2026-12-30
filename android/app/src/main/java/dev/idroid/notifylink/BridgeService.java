@@ -44,8 +44,8 @@ import org.json.JSONObject;
 /**
  * 前台服务 + 127.0.0.1:8765 上的一行一条 JSON。
  *
- * iDroid 的 guest 网络直通宿主 socket（kernel/bsd_net.cpp:2654 的 connect 就是 host(connect(...))），
- * 所以 iOS 里连 127.0.0.1:8765 命中的就是这个服务，不需要局域网也不需要 root。
+ * iDroid / Droidmony 的 guest 网络直通宿主 socket（iDroid 的 kernel/bsd_net.cpp:2654 的 connect 就是 host(connect(...))），
+ * 所以 iOS / 鸿蒙端连 127.0.0.1:8765 命中的就是这个服务，不需要局域网也不需要 root。
  * 只绑 loopback，不对外暴露。
  */
 public final class BridgeService extends Service {
@@ -74,7 +74,7 @@ public final class BridgeService extends Service {
     /** 包名 -> 图标 PNG 的 base64；空串表示取不到，避免反复尝试。 */
     private static final Map<String, String> ICON_CACHE = new ConcurrentHashMap<>();
 
-    /** 把 App 图标缩成 96x96 PNG 转 base64，只在 iOS 明确索要时调用。 */
+    /** 把 App 图标缩成 96x96 PNG 转 base64，只在客户端明确索要时调用。 */
     private String iconBase64(String pkg) {
         if (pkg == null || pkg.isEmpty()) return null;
         String cached = ICON_CACHE.get(pkg);
@@ -107,7 +107,7 @@ public final class BridgeService extends Service {
         return s != null && s.running;
     }
 
-    /** 当前连着的 iOS 客户端数量，界面拿来判断「到底有没有人连上来」。 */
+    /** 当前连着的客户端数量，界面拿来判断「到底有没有人连上来」。 */
     static int clientCount() {
         BridgeService s = instance;
         return s == null ? 0 : s.clients.size();
@@ -230,14 +230,14 @@ public final class BridgeService extends Service {
             }
             Client client = new Client(socket);
             clients.add(client);
-            AppLog.add(this, "iOS 客户端已连接，等待配对码校验（当前 " + clients.size() + " 个）");
+            AppLog.add(this, "客户端已连接，等待配对码校验（当前 " + clients.size() + " 个）");
             Thread reader = new Thread(client::readClient, "bridge-client-read");
             reader.setDaemon(true);
             reader.start();
         }
     }
 
-    /** 重置配对码后断开所有已连接的 iOS 客户端，让它们用新码重新配对。 */
+    /** 重置配对码后断开所有已连接的客户端，让它们用新码重新配对。 */
     static void disconnectClients() {
         BridgeService s = instance;
         if (s == null) return;
@@ -311,12 +311,12 @@ public final class BridgeService extends Service {
                         socket.getOutputStream().flush();
                     } catch (Exception ignored) {
                     }
-                    AppLog.add(BridgeService.this, "iOS 客户端配对码校验失败，已断开");
+                    AppLog.add(BridgeService.this, "客户端配对码校验失败，已断开");
                     close();
                     return;
                 }
                 socket.setSoTimeout(0);
-                AppLog.add(BridgeService.this, "iOS 客户端配对校验通过");
+                AppLog.add(BridgeService.this, "客户端配对校验通过");
 
                 // 校验通过后才把连接交给写线程，开始发 hello/补发/实时通知。
                 offer("{\"hello\":1,\"replay\":" + REPLAY + "}");
@@ -337,7 +337,7 @@ public final class BridgeService extends Service {
                                 r.put("pkg_icon", pkg);
                                 r.put("png", png);
                                 offer(r.toString());
-                                AppLog.add(BridgeService.this, "向 iOS 发送应用图标：" + pkg);
+                                AppLog.add(BridgeService.this, "向客户端发送应用图标：" + pkg);
                             }
                         }
                     } catch (Exception ignored) {
@@ -361,7 +361,7 @@ public final class BridgeService extends Service {
                 socket.close();
             } catch (IOException ignored) {
             }
-            if (first) AppLog.add(BridgeService.this, "iOS 客户端断开（当前 " + clients.size() + " 个）");
+            if (first) AppLog.add(BridgeService.this, "客户端断开（当前 " + clients.size() + " 个）");
         }
     }
 
@@ -378,7 +378,7 @@ public final class BridgeService extends Service {
                 : new Notification.Builder(this);
         Notification notice = builder
                 .setContentTitle("通知桥运行中")
-                .setContentText("宿主通知会转发到 iDroid，端口 " + PORT)
+                .setContentText("宿主通知会转发到 iDroid / Droidmony，端口 " + PORT)
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setOngoing(true)
                 .setShowWhen(false)

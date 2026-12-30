@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "NotifyLink 鸿蒙端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "接收 Android 通知并显示为鸿蒙本地通知"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "通知桥"
+    }
+  ]
+}

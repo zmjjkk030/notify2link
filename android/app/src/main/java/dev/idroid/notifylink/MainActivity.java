@@ -99,7 +99,7 @@ public final class MainActivity extends Activity {
         pair.setOrientation(LinearLayout.HORIZONTAL);
         pair.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout pairText = column();
-        text(pairText, "配对码（在 iDroid 的「通知桥」里填这个）", 13, DIM);
+        text(pairText, "配对码（在 iDroid / Droidmony 的「通知桥」里填这个）", 13, DIM);
         pairCode = text(pairText, Pairing.token(this), 24, Color.WHITE);
         pairCode.setTypeface(Typeface.MONOSPACE);
         pair.addView(pairText, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -124,7 +124,7 @@ public final class MainActivity extends Activity {
         actionRow(perms, res("ic_repeat", android.R.drawable.ic_menu_rotate), "自启动 / 后台管理",
                 "点按进入系统自启动设置（不同机型入口不同）", v -> openAutostart());
         text(perms, "国产 ROM 还要允许「后台运行 / 后台弹出界面」，"
-                + "并在多任务里锁定本应用和 iDroid，否则后台会被冻结，收不到消息。", 13, DIM);
+                + "并在多任务里锁定本应用和接收端（iDroid / Droidmony），否则后台会被冻结，收不到消息。", 13, DIM);
 
         logView = new LogView(this);
         pages = new View[]{scroll(page), scroll(perms), new AppFilterView(this), logView};
@@ -197,8 +197,8 @@ public final class MainActivity extends Activity {
         else if (!access) { title = "需要通知使用权"; sub = "到“权限”页开启"; }
         else if (!listening) { title = "监听未连接"; sub = "关掉通知使用权再打开，或重启手机"; }
         else if (!running) { title = "桥接已停止"; sub = "点“启动桥接”开始转发"; color = OFF; glyph = res("ic_stop", android.R.drawable.ic_media_pause); }
-        else if (clients == 0) { title = "等待 iDroid 连接"; sub = "在 iDroid 里打开通知桥，地址 127.0.0.1:" + BridgeService.PORT; glyph = res("ic_phone", android.R.drawable.ic_menu_call); }
-        else { title = "正在转发"; sub = "已连接 " + clients + " 个 iOS 客户端"; color = GREEN; glyph = res("ic_check", android.R.drawable.star_on); }
+        else if (clients == 0) { title = "等待接收端连接"; sub = "在 iDroid 或 Droidmony 里打开通知桥，地址 127.0.0.1:" + BridgeService.PORT; glyph = res("ic_phone", android.R.drawable.ic_menu_call); }
+        else { title = "正在转发"; sub = "已连接 " + clients + " 个客户端"; color = GREEN; glyph = res("ic_check", android.R.drawable.star_on); }
         heroIcon.setImageResource(glyph);
         heroIcon.setBackground(round(color, 36));
         heroTitle.setText(title);
@@ -207,7 +207,7 @@ public final class MainActivity extends Activity {
         node(0, "读取通知\n", listening ? "正常" : access ? "未连接" : "未授权", listening ? GREEN : AMBER);
         node(1, "桥接服务\n", error != null ? "出错" : running ? "运行中" : "已停止",
                 error != null ? RED : running ? GREEN : OFF);
-        node(2, "iDroid\n", !running ? "未启动" : clients > 0 ? "已连接" : "等待中",
+        node(2, "接收端\n", !running ? "未启动" : clients > 0 ? "已连接" : "等待中",
                 !running ? OFF : clients > 0 ? GREEN : AMBER);
         link[0].setBackgroundColor(listening && running ? GREEN : OFF);
         link[1].setBackgroundColor(running && clients > 0 ? GREEN : OFF);
@@ -258,7 +258,7 @@ public final class MainActivity extends Activity {
     private void resetToken() {
         String t = Pairing.regenerate(this);
         if (pairCode != null) pairCode.setText(t);
-        AppLog.add(this, "配对码已重置，已断开现有 iOS 连接");
+        AppLog.add(this, "配对码已重置，已断开现有客户端连接");
         BridgeService.disconnectClients();
         refreshNow();
         Toast.makeText(this, "新配对码：" + t, Toast.LENGTH_LONG).show();

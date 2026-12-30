@@ -1,0 +1,11 @@
+{
+  "modelVersion": "6.1.1",
+  "name": "notifylink-harmony",
+  "version": "1.0.0",
+  "description": "NotifyLink HarmonyOS client for Droidmony",
+  "main": "",
+  "author": "zmjjkk030",
+  "license": "GPL-3.0-or-later",
+  "dependencies": {},
+  "devDependencies": {}
+}
